@@ -229,13 +229,15 @@ const hookServer = http.createServer(async (req, res) => {
   const text = (code, body) => res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8' }).end(body + '\n');
   try {
     if (event === 'preview') {
-      win.webContents.send('preview:open', id, u.searchParams.get('url') || '');
-      return text(200, u.searchParams.get('url') ? `Opened in the preview: ${u.searchParams.get('url')}` : 'Preview shown.');
+      const url = u.searchParams.get('url') || '';
+      const newtab = /^(1|true|yes)$/i.test(u.searchParams.get('newtab') || '');
+      win.webContents.send('preview:open', id, url, { newtab });
+      return text(200, !url ? 'Preview shown.' : newtab ? `Opened in a new preview tab: ${url}` : `Opened in the preview: ${url}`);
     }
     const project = tabProject.get(id);
     if (event === 'shot' || event === 'console') {
       const wc = project && previewWc.get(project.toLowerCase());
-      if (!wc || wc.isDestroyed()) return text(404, 'No preview is open for this project yet. Open one with /preview?url=…');
+      if (!wc || wc.isDestroyed()) return text(404, 'No page is open in the front preview tab for this project. Open one with /preview?url=…');
       if (event === 'console') {
         const onlyBad = u.searchParams.get('errors') === '1';
         const lines = (consoleLog.get(wc.id) || []).filter(l => !onlyBad || /^(error|warning)/.test(l));
@@ -286,20 +288,22 @@ async function offscreenShot(url) {
     return await w.webContents.capturePage();
   } finally { w.destroy(); }
 }
-const previewWc = new Map();    // project folder (lowercase) -> the preview's webContents
+const previewWc = new Map();    // project folder (lowercase) -> webContents of its front preview tab
 const consoleLog = new Map();   // webContents id -> recent console lines
 const CONSOLE_LEVELS = ['debug', 'info', 'warning', 'error'];
 
+// The renderer reports which preview tab is in front (0: an empty tab, so /shot and /console have nothing).
 ipcMain.on('preview:attached', (_e, project, wcId) => {
-  const wc = webContents.fromId(wcId);
-  if (wc) previewWc.set(String(project).toLowerCase(), wc);
+  const key = String(project).toLowerCase();
+  const wc = wcId ? webContents.fromId(wcId) : null;
+  if (wc) previewWc.set(key, wc); else previewWc.delete(key);
 });
 
 app.on('web-contents-created', (_e, wc) => {
   if (wc.getType() !== 'webview') return;
-  // Links that open a new window: local ones stay in the pane, everything else goes to the real browser.
+  // Links that open a new window: local ones open as a new preview tab, everything else goes to the real browser.
   wc.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url)) wc.loadURL(url);
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url)) win?.webContents.send('preview:popup', wc.id, url);
     else if (/^https?:/i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
@@ -325,6 +329,10 @@ app.on('web-contents-created', (_e, wc) => {
     else if ((input.control && k === 'r') || k === 'f5') { ev.preventDefault(); wc.reload(); }
     else if (k === 'f12') { ev.preventDefault(); wc.openDevTools({ mode: 'detach' }); }
     else if (input.control && k === 'tab') { ev.preventDefault(); win?.webContents.send('preview:key', input.shift ? 'prev' : 'next'); }
+    // The preview's own tabs. Ctrl+Tab above stays Deck's (switches terminal tabs), so these cycle with Ctrl+PgDn/PgUp.
+    else if (input.control && !input.shift && !input.alt && k === 't') { ev.preventDefault(); win?.webContents.send('preview:key', 'tab-new'); }
+    else if (input.control && !input.shift && !input.alt && k === 'w') { ev.preventDefault(); win?.webContents.send('preview:key', 'tab-close'); }
+    else if (input.control && (k === 'pagedown' || k === 'pageup')) { ev.preventDefault(); win?.webContents.send('preview:key', k === 'pageup' ? 'tab-prev' : 'tab-next'); }
   });
 });
 

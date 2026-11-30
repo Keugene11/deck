@@ -163,6 +163,17 @@ body.side-hidden #sidebar { display: none; }
 body.resizing { cursor: col-resize; user-select: none; }
 body.resizing #pv-stage::after { content: ''; position: absolute; inset: 0; }   /* keeps the webview from eating the drag */
 #preview { flex: none; display: flex; flex-direction: column; background: #111; min-width: 320px; position: relative; }
+/* The preview's own tabs: a smaller copy of the terminal tab bar. */
+#pv-tabs { flex: none; display: flex; height: 30px; background: var(--tabbar); border-bottom: 1px solid var(--border); overflow-x: auto; overflow-y: hidden; }
+#pv-tabs::-webkit-scrollbar { height: 0; }
+.pv-tab { display: flex; align-items: center; gap: 4px; flex: 0 1 180px; min-width: 70px; height: 29px; padding: 0 4px 0 10px;
+  background: var(--tab); color: var(--fg-dim); border-right: 1px solid var(--border); border-top: 1px solid transparent; cursor: pointer; font-size: 12px; }
+.pv-tab:hover { color: var(--fg); }
+.pv-tab.active { background: var(--tab-active); color: #fff; border-top-color: var(--accent); }
+.pv-tab .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-tab .close { flex: none; width: 18px; height: 18px; border-radius: 4px; font-size: 13px; line-height: 1; visibility: hidden; }
+.pv-tab.active .close, .pv-tab:hover .close { visibility: visible; }
+.pv-add { flex: none; width: 28px; height: 29px; font-size: 16px; line-height: 1; }
 .pv-bar { flex: none; display: flex; align-items: center; gap: 2px; height: 36px; padding: 0 6px; background: var(--side); border-bottom: 1px solid var(--border); }
 .pv-bar button { width: 28px; height: 26px; border-radius: 5px; font-size: 16px; line-height: 1; display: grid; place-items: center; flex: none; }
 .pv-bar button:disabled { opacity: .35; cursor: default; background: none; color: var(--fg-dim); }
@@ -196,7 +207,7 @@ body.pv-full #editor { flex: 1; }
 #pv-stage.phone { background: #111; }
 #pv-stage.phone .pv-box { padding: 16px 0; justify-content: center; }
 #pv-stage.phone .pv-box webview { flex: none; width: 390px; max-width: calc(100% - 24px); border-radius: 14px; overflow: hidden; box-shadow: 0 0 0 1px #333, 0 10px 40px rgba(0,0,0,.6); }
-#pv-empty { position: absolute; inset: 36px 0 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+#pv-empty { position: absolute; inset: 66px 0 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
   padding: 24px; text-align: center; background: var(--bg); color: var(--fg-dim); }
 #pv-empty[hidden] { display: none; }
 #pv-empty .big { font-size: 17px; color: var(--fg); }

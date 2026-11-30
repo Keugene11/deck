@@ -322,6 +322,13 @@ function terminalKey(e, term) {
 function appKey(e) {
   const k = e.key.toLowerCase();
   const t = activeTab();
+  // Focus on the preview's own bar (URL box, its tab strip): browser-style keys act on the preview's tabs.
+  // (Keys pressed inside the page itself come through main.js as preview:key.) Ctrl+Tab stays Deck's.
+  if (document.activeElement?.closest?.('#preview') && e.ctrlKey && !e.shiftKey && !e.altKey) {
+    if (k === 't') { newPvTabUi(); return true; }
+    if (k === 'w') { closePvTabUi(); return true; }
+    if (e.key === 'PageDown' || e.key === 'PageUp') { cyclePvTab(e.key === 'PageUp' ? -1 : 1); return true; }
+  }
   if (e.ctrlKey && !e.shiftKey && k === 'p') { openQuickOpen(); return true; }
   if (e.ctrlKey && !e.shiftKey && k === 's' && t?.kind === 'file') { saveFile(t); return true; }
   if (e.ctrlKey && e.shiftKey && k === 't') { if (t) newTab(t.project, 'claude'); else $('#search').focus(); return true; }
@@ -713,13 +720,17 @@ $('#quickopen').addEventListener('mousedown', e => { if (e.target.id === 'quicko
 const pv = {
   open: store.get('previewOpen', false),
   width: store.get('previewWidth', 0),
-  urls: store.get('previewUrls', {}),       // project path -> last URL
+  urls: store.get('previewUrls', {}),       // project path -> URL of the tab in front (also read for pre-tabs saves)
+  saved: store.get('previewTabs', {}),      // project path -> { urls: [...], active: index }: its preview tabs
   phone: store.get('previewPhone', {}),     // project path -> true when shown at phone width, else PC (1280px, scaled)
   full: false,                              // preview filling the whole window
-  views: new Map(),                         // project path -> { box, wv, url, ready, wcId, failed }
+  groups: new Map(),                        // project path -> { tabs: [view], active: view }
   seen: new Map(),                          // project path -> Set of local URLs seen in its terminals
   project: null,
 };
+// A view is one preview tab: { key, url, title, box, wv, ready, wcId, failed, stale }. Its webview is made the
+// first time it's shown or navigated, then kept (hidden) while other tabs are in front, so switching never reloads.
+let pvKey = 1;
 const LOCAL_URL = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::\d{2,5})?(?:\/[^\s'"`<>)\]]*)?/g;
 const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)/g;
 
@@ -730,7 +741,45 @@ function normUrl(raw) {
   if (!/^[a-z][\w+.-]*:/i.test(u)) u = (/^(localhost|127\.|\[::1\]|[\w.-]+:\d+)/i.test(u) ? 'http://' : 'https://') + u;
   return u.replace('://0.0.0.0', '://localhost');
 }
-const pvFor = p => pv.views.get(p.path);
+const newView = url => ({ key: pvKey++, url: url || '', title: '', box: null, wv: null, ready: false, failed: null, stale: false });
+// This project's tabs, restored from the last run (lazily: a tab only loads once you look at it).
+function groupFor(p) {
+  let g = pv.groups.get(p.path);
+  if (g) return g;
+  const saved = pv.saved[p.path] || (pv.urls[p.path] ? { urls: [pv.urls[p.path]], active: 0 } : null);
+  const list = (saved?.urls || []).filter(Boolean).map(newView);
+  if (!list.length) list.push(newView(''));
+  g = { tabs: list, active: list[Math.min(Math.max(saved?.active || 0, 0), list.length - 1)] };
+  pv.groups.set(p.path, g);
+  return g;
+}
+const pvFor = p => groupFor(p).active;
+const pvOnScreen = p => pv.project?.path === p.path;
+function savePvTabs(p) {
+  const g = pv.groups.get(p.path);
+  if (!g) return;
+  const kept = g.tabs.filter(v => v.url);
+  if (kept.length) {
+    pv.saved[p.path] = { urls: kept.map(v => v.url), active: Math.max(0, kept.indexOf(g.active)) };
+    pv.urls[p.path] = g.active.url || kept[0].url;
+  } else { delete pv.saved[p.path]; delete pv.urls[p.path]; }
+  store.set('previewTabs', pv.saved);
+  store.set('previewUrls', pv.urls);
+}
+const sameDoc = (a, b) => {
+  try {
+    const x = new URL(a), y = new URL(b);
+    return x.origin === y.origin && x.pathname.replace(/\/+$/, '') === y.pathname.replace(/\/+$/, '');
+  } catch { return false; }
+};
+function tabLabel(v) {
+  if (v.title) return v.title;
+  if (!v.url) return 'New tab';
+  try {
+    const u = new URL(v.url);
+    return u.protocol === 'file:' ? decodeURIComponent(u.pathname.split('/').pop()) : u.host + (u.pathname === '/' ? '' : u.pathname);
+  } catch { return v.url; }
+}
 
 function layoutPreview() {
   const on = pv.open && !!pv.project;
@@ -753,69 +802,157 @@ function setPreviewOpen(open) {
 }
 function togglePreview() { setPreviewOpen(!pv.open); }
 
+// Only the front tab of the project on screen is visible; every other webview stays alive, hidden.
+function showBoxes() {
+  for (const [path, g] of pv.groups) for (const v of g.tabs) if (v.box) v.box.hidden = !pv.project || path !== pv.project.path || v !== g.active;
+}
 function showPreviewFor(project) {
   pv.project = project;
-  for (const [path, v] of pv.views) v.box.hidden = !project || path !== project.path;
+  showBoxes();
   layoutPreview();
   if (project) renderPreview();
 }
 
-// Navigates this project's page (creating the webview the first time).
-function previewGo(project, raw, { show = true } = {}) {
+// Makes the tab's webview (the first time it's needed) and starts loading its URL.
+function ensureView(project, v) {
+  if (v.wv || !v.url) return;
+  const box = document.createElement('div');
+  box.className = 'pv-box';
+  const wv = document.createElement('webview');
+  wv.setAttribute('partition', 'persist:preview');
+  wv.setAttribute('allowpopups', '');
+  box.appendChild(wv);
+  $('#pv-stage').appendChild(box);
+  Object.assign(v, { box, wv, ready: false, failed: null });
+  const g = groupFor(project);
+  const inFront = () => pvOnScreen(project) && g.active === v;
+  const nav = e => {
+    if (e.isMainFrame === false) return;
+    v.url = e.url; v.failed = null;
+    savePvTabs(project);
+    if (pvOnScreen(project)) renderPreview();
+  };
+  wv.addEventListener('did-navigate', nav);
+  wv.addEventListener('did-navigate-in-page', nav);
+  wv.addEventListener('page-title-updated', e => { v.title = e.title || ''; if (pvOnScreen(project)) renderPvTabs(project); });
+  wv.addEventListener('dom-ready', () => {
+    v.ready = true;
+    v.wcId = wv.getWebContentsId();
+    if (g.active === v) window.deck.previewAttached(project.path, v.wcId);
+    if (pvOnScreen(project)) renderPreview();
+  });
+  wv.addEventListener('did-fail-load', e => {
+    if (!e.isMainFrame || e.errorCode === -3) return;   // -3: aborted by a newer navigation
+    v.failed = { url: e.validatedURL, why: e.errorDescription, code: e.errorCode };
+    if (pvOnScreen(project)) renderPreview();
+    // A dev server that is still starting: keep trying for a bit.
+    if (e.errorCode === -102 && (v.retries = (v.retries || 0) + 1) < 40) setTimeout(() => { if (v.failed) wv.loadURL(v.failed.url).catch(() => {}); }, 1500);
+  });
+  wv.addEventListener('did-start-loading', () => { if (inFront()) $('#pv-reload').classList.add('busy'); });
+  wv.addEventListener('did-stop-loading', () => { if (inFront()) $('#pv-reload').classList.remove('busy'); });
+  box.hidden = !inFront();
+  wv.src = v.url;
+  fitViewport();
+}
+
+// Brings one of a project's tabs to the front (visible only if that project is on screen). Never reloads it.
+function selectPvTab(project, v) {
+  const g = groupFor(project);
+  if (!g.tabs.includes(v)) return;
+  g.active = v;
+  if (v.url && !v.wv) ensureView(project, v);
+  window.deck.previewAttached(project.path, v.ready ? v.wcId : 0);   // /shot and /console follow the front tab
+  showBoxes();
+  savePvTabs(project);
+  if (pvOnScreen(project)) {
+    let loading = false;
+    try { loading = !!(v.ready && v.wv.isLoading()); } catch {}
+    $('#pv-reload').classList.toggle('busy', loading);
+    $('#pv-url').value = v.url;   // even while the URL box has focus (Ctrl+W / Ctrl+PgDn from it)
+    renderPreview();
+  }
+}
+function addPvTab(project, url = '') {
+  const g = groupFor(project);
+  const v = newView(url);
+  g.tabs.splice(g.tabs.indexOf(g.active) + 1, 0, v);
+  return v;
+}
+// Closing the last tab leaves one empty tab.
+function closePvTab(project, v) {
+  const g = groupFor(project);
+  const i = g.tabs.indexOf(v);
+  if (i < 0) return;
+  g.tabs.splice(i, 1);
+  v.box?.remove();
+  if (!g.tabs.length) g.tabs.push(newView(''));
+  if (g.active === v) selectPvTab(project, g.tabs[Math.min(i, g.tabs.length - 1)]);
+  else { savePvTabs(project); if (pvOnScreen(project)) renderPreview(); }
+}
+function newPvTabUi() {
+  const p = pv.project;
+  if (!p) return;
+  if (!pv.open) setPreviewOpen(true);
+  selectPvTab(p, addPvTab(p));
+  requestAnimationFrame(() => $('#pv-url').focus());
+}
+function closePvTabUi() { const p = pv.project; if (p && pv.open) closePvTab(p, pvFor(p)); }
+function cyclePvTab(dir) {
+  const p = pv.project;
+  if (!p || !pv.open) return;
+  const g = groupFor(p);
+  selectPvTab(p, g.tabs[(g.tabs.indexOf(g.active) + dir + g.tabs.length) % g.tabs.length]);
+}
+
+// Navigates a project's preview: by default the tab in front. newTab opens a fresh tab for the URL; match
+// reuses a tab already showing that page (same origin + path), bringing it to the front and loading the URL again.
+function previewGo(project, raw, { show = true, newTab = false, match = false } = {}) {
   const url = normUrl(raw);
   if (!url) return;
-  let v = pvFor(project);
-  if (!v) {
-    const box = document.createElement('div');
-    box.className = 'pv-box';
-    const wv = document.createElement('webview');
-    wv.setAttribute('partition', 'persist:preview');
-    wv.setAttribute('allowpopups', '');
-    box.appendChild(wv);
-    $('#pv-stage').appendChild(box);
-    v = { box, wv, url, ready: false, failed: null, stale: false };
-    pv.views.set(project.path, v);
-    const nav = e => {
-      if (e.isMainFrame === false) return;
-      v.url = e.url; v.failed = null;
-      pv.urls[project.path] = e.url; store.set('previewUrls', pv.urls);
-      if (pv.project?.path === project.path) renderPreview();
-    };
-    wv.addEventListener('did-navigate', nav);
-    wv.addEventListener('did-navigate-in-page', nav);
-    wv.addEventListener('dom-ready', () => {
-      v.ready = true;
-      v.wcId = wv.getWebContentsId();
-      window.deck.previewAttached(project.path, v.wcId);
-      if (pv.project?.path === project.path) renderPreview();
-    });
-    wv.addEventListener('did-fail-load', e => {
-      if (!e.isMainFrame || e.errorCode === -3) return;   // -3: aborted by a newer navigation
-      v.failed = { url: e.validatedURL, why: e.errorDescription, code: e.errorCode };
-      if (pv.project?.path === project.path) renderPreview();
-      // A dev server that is still starting: keep trying for a bit.
-      if (e.errorCode === -102 && (v.retries = (v.retries || 0) + 1) < 40) setTimeout(() => { if (v.failed) wv.loadURL(v.failed.url).catch(() => {}); }, 1500);
-    });
-    wv.addEventListener('did-start-loading', () => { $('#pv-reload').classList.add('busy'); });
-    wv.addEventListener('did-stop-loading', () => { $('#pv-reload').classList.remove('busy'); });
-    v.box.hidden = pv.project?.path !== project.path;
-    wv.src = url;
-  } else {
-    v.retries = 0; v.failed = null;
-    if (v.ready) v.wv.loadURL(url).catch(() => {}); else v.wv.src = url;
-  }
-  v.url = url; v.stale = false;
-  pv.urls[project.path] = url; store.set('previewUrls', pv.urls);
+  const g = groupFor(project);
+  const v = newTab && g.active.url ? addPvTab(project) :   // an empty tab in front takes it instead
+    newTab ? g.active : (match && g.tabs.find(x => x.url && sameDoc(x.url, url))) || g.active;
+  v.url = url; v.stale = false; v.retries = 0; v.failed = null;
+  if (!v.wv) ensureView(project, v);
+  else if (v.ready) v.wv.loadURL(url).catch(() => {}); else v.wv.src = url;
+  if (g.active !== v) selectPvTab(project, v); else savePvTabs(project);
   if (show && !pv.open) setPreviewOpen(true);
-  if (pv.project?.path === project.path) renderPreview();
+  if (pvOnScreen(project)) renderPreview();
+}
+
+// The strip of this project's preview tabs, above the URL bar.
+function renderPvTabs(p) {
+  const g = groupFor(p);
+  const strip = $('#pv-tabs');
+  strip.innerHTML = '';
+  for (const v of g.tabs) {
+    const el = document.createElement('div');
+    el.className = 'pv-tab' + (v === g.active ? ' active' : '');
+    el.innerHTML = '<span class="label"></span><button class="close" title="Close tab (Ctrl+W)">×</button>';
+    el.querySelector('.label').textContent = tabLabel(v);
+    el.title = v.url ? (v.title ? `${v.title}\n${v.url}` : v.url) : 'New tab';
+    el.onclick = () => selectPvTab(p, v);
+    el.onmousedown = e => { if (e.button === 1) e.preventDefault(); };   // no autoscroll on middle-click
+    el.onauxclick = e => { if (e.button === 1) closePvTab(p, v); };
+    el.querySelector('.close').onclick = e => { e.stopPropagation(); closePvTab(p, v); };
+    strip.appendChild(el);
+  }
+  const add = document.createElement('button');
+  add.className = 'pv-add';
+  add.title = 'New preview tab (Ctrl+T)';
+  add.textContent = '+';
+  add.onclick = newPvTabUi;
+  strip.appendChild(add);
+  strip.querySelector('.pv-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
 async function renderPreview() {
   const p = pv.project;
   if (!p || !pv.open) return;
   const v = pvFor(p);
-  // Coming back to a project whose page isn't loaded yet in this run: reopen the last URL.
-  if (!v && pv.urls[p.path]) return previewGo(p, pv.urls[p.path], { show: false });
+  // Coming back to a project whose front tab isn't loaded yet in this run: load it now.
+  if (v.url && !v.wv) { ensureView(p, v); window.deck.previewAttached(p.path, 0); }
+  renderPvTabs(p);
   const phone = !!pv.phone[p.path];
   $('#pv-stage').classList.toggle('phone', phone);
   $('#pv-stage').classList.toggle('pc', !phone);
@@ -837,11 +974,11 @@ async function renderPreview() {
       ? `Nothing is running at ${new URL(v.failed.url).host}${server ? ' yet. The server is starting…' : '.'}`
       : `Couldn't load ${v.failed.url}: ${v.failed.why}`;
   } else note.hidden = true;
-  const empty = !v;
+  const empty = !v.wv;
   $('#pv-empty').hidden = !empty;
   if (empty) {
     const dev = await detectFor(p);
-    if (pv.project !== p) return;
+    if (pv.project !== p || pvFor(p) !== v) return;
     const btn = $('#pv-start');
     btn.hidden = !dev || !!server;
     if (dev) btn.innerHTML = `<span class="play">▶</span> ${dev.file ? 'Open' : 'Start'} <code></code>`, btn.querySelector('code').textContent = dev.label;
@@ -892,47 +1029,63 @@ function sniffUrls(t, data) {
   t.tail = t.tail.slice(-80);   // don't match the same text twice
   if (!fresh) return;
   const v = pvFor(t.project);
-  if ((t.kind === 'server' || t.kind === 'shell') && (!v || v.failed)) previewGo(t.project, fresh, { show: t.kind === 'server' || pv.open });
+  if ((t.kind === 'server' || t.kind === 'shell') && (!v.wv || v.failed)) previewGo(t.project, fresh, { show: t.kind === 'server' || pv.open });
   else if (pv.project?.path === t.project.path) renderPreview();
 }
 
 // Claude finished a turn: mark reload (dev servers with hot reload already updated the page).
 function previewMaybeStale(project) {
   const v = pvFor(project);
-  if (!v) return;
+  if (!v.wv) return;
   v.stale = true;
   if (pv.project?.path === project.path) renderPreview();
 }
 
-window.deck.onPreviewOpen((id, url) => {
+// Claude's /preview: a tab already showing that page is reused (and reloaded); otherwise the front tab
+// navigates, or a new preview tab opens when it asked for newtab=1.
+window.deck.onPreviewOpen((id, url, opts = {}) => {
   const t = tabs.find(x => x.id === id);
   const p = t?.project || pv.project;
   if (!p) return;
+  const how = { newTab: !!opts.newtab, match: !opts.newtab };
   // Never switch tabs for this: background Claude sessions call it all the time. A project that isn't
   // on screen loads its page quietly and its tab gets a marker; you see it when you go there.
   if (activeTab() && activeTab().project.path !== p.path) {
-    if (url) previewGo(p, url, { show: false });
+    if (url) previewGo(p, url, { ...how, show: false });
     if (t) t.tabEl.classList.add('pv-ready');
     return;
   }
-  if (url) previewGo(p, url); else { setPreviewOpen(true); showPreviewFor(p); }
+  if (url) previewGo(p, url, how); else { setPreviewOpen(true); showPreviewFor(p); }
+});
+// A link in the preview that opens a new window (target=_blank, window.open) to a local page: a new preview tab
+// next to the one it came from. Other sites still go to the real browser (main.js decides which).
+window.deck.onPreviewPopup((wcId, url) => {
+  for (const [path, g] of pv.groups) {
+    if (!g.tabs.some(v => v.wcId === wcId)) continue;
+    const p = projects.find(x => x.path === path) || (pv.project?.path === path ? pv.project : null);
+    if (p) previewGo(p, url, { newTab: true, show: false });
+    return;
+  }
 });
 window.deck.onPreviewKey(k => {
   if (k === 'toggle') togglePreview();
   else if (k === 'full') setPreviewFull(!pv.full);
   else if (k === 'exit-full') { if (pv.full) setPreviewFull(false); }
+  else if (k === 'tab-new') newPvTabUi();
+  else if (k === 'tab-close') closePvTabUi();
+  else if (k === 'tab-next' || k === 'tab-prev') cyclePvTab(k === 'tab-prev' ? -1 : 1);
   else cycle(k === 'prev' ? -1 : 1);
 });
 
 $('#toggle-preview').onclick = togglePreview;
 $('#pv-close').onclick = () => { setPreviewFull(false); setPreviewOpen(false); };
-$('#pv-back').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.wv.canGoBack()) v.wv.goBack(); };
-$('#pv-fwd').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.wv.canGoForward()) v.wv.goForward(); };
+$('#pv-back').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.ready && v.wv.canGoBack()) v.wv.goBack(); };
+$('#pv-fwd').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.ready && v.wv.canGoForward()) v.wv.goForward(); };
 $('#pv-reload').onclick = () => {
   const v = pv.project && pvFor(pv.project);
-  if (!v) return;
+  if (!v?.wv) return;
   v.stale = false;
-  if (v.failed) previewGo(pv.project, v.failed.url); else v.wv.reload();
+  if (v.failed) previewGo(pv.project, v.failed.url); else if (v.ready) v.wv.reload();
   renderPreview();
 };
 $('#pv-mode').onclick = e => {
@@ -949,7 +1102,8 @@ function fitViewport() {
   const PC_WIDTH = 1280;
   const stage = $('#pv-stage');
   const pc = stage.classList.contains('pc');
-  for (const [, v] of pv.views) {
+  for (const v of [...pv.groups.values()].flatMap(g => g.tabs)) {
+    if (!v.wv) continue;
     const s = v.wv.style;
     const W = stage.clientWidth, H = stage.clientHeight;
     const scale = pc && W ? W / PC_WIDTH : 1;
