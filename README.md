@@ -9,6 +9,11 @@ A desktop app for running many Claude Code sessions at once. Your projects are l
 - **Built for running several at once**: every Claude tab is started with [parallel.md](parallel.md) appended to its system prompt, so sessions sharing a folder commit only their own files, type-check before pushing, and deploy from a clean checkout instead of shipping each other's half-finished edits.
 - **PowerShell tabs** sit beside them, for when you want a shell in the same folder.
 - **Open files without leaving Deck**: click any file path in terminal output (`src/lib/foo.ts:42` jumps to the line), press Ctrl+P to go to a file by fuzzy name (add `:line` to jump), or browse the file tree under the project list. Files open in their own tabs with line numbers and editing (Ctrl+S saves). A tab you haven't touched follows the disk, so it updates as Claude edits; if you have unsaved changes it warns instead. Images preview too.
+- **Live preview beside the terminal** (Ctrl+\): the app you're building runs in a browser pane on the right, so you can test every change without leaving Deck. Each project keeps its own page while you switch tabs. It fills itself in:
+  - **Start**: detects the project's dev script (`pnpm dev`, also in `web/`, `app/`, `frontend/`…, or a plain `index.html`) and runs it in a server tab whose logs stay visible. The page opens as soon as the server prints its URL, and keeps retrying while it boots.
+  - **Any localhost URL** a server or PowerShell tab prints becomes the page (when none is loaded) or a suggestion in the URL bar.
+  - **Claude drives it**: every Claude tab gets `$DECK_PREVIEW` and is told about it ([preview.md](preview.md)). `curl -s -G "$DECK_PREVIEW/preview" --data-urlencode "url=…"` opens the exact page it just changed; `/shot` saves a PNG of what you're seeing so Claude can check its own work; `/console` returns the page's console errors.
+  - Back/forward/reload, URL bar, phone width (390px), DevTools (F12), open in your browser, drag the divider to resize. When Claude finishes a turn the reload button gets a dot (hot-reloading dev servers have already updated the page). Logins in the pane persist.
 - Real terminals (xterm.js on node-pty), with truecolor, copy/paste, and adjustable font size.
 
 ## Shortcuts
@@ -26,6 +31,8 @@ A desktop app for running many Claude Code sessions at once. Your projects are l
 | Ctrl+S | Save the open file tab |
 | Ctrl+Shift+B | Show/hide the project list |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Font size up / down / reset |
+| Ctrl+\ | Show/hide the preview |
+| Ctrl+R / F5, F12 (in the preview) | Reload the page, DevTools |
 
 ## Run it
 

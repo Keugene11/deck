@@ -113,7 +113,7 @@ function labelFor(project, kind) {
   return project.name + (same ? ` ${same + 1}` : '');
 }
 
-async function newTab(project, kind = 'claude', focus = true) {
+async function newTab(project, kind = 'claude', focus = true, server = null) {
   const id = `t${nextId++}`;
   const el = document.createElement('div');
   el.className = 'term';
@@ -145,15 +145,15 @@ async function newTab(project, kind = 'claude', focus = true) {
 
   const tabEl = document.createElement('div');
   tabEl.className = 'tab';
-  tabEl.innerHTML = `<span class="dot"></span><span class="label"></span><span class="kind">${kind === 'shell' ? 'pwsh' : ''}</span><button class="close" title="Close (Ctrl+Shift+W)">×</button>`;
-  tabEl.querySelector('.label').textContent = labelFor(project, kind);
+  tabEl.innerHTML = `<span class="dot"></span><span class="label"></span><span class="kind">${kind === 'shell' ? 'pwsh' : kind === 'server' ? 'server' : ''}</span><button class="close" title="Close (Ctrl+Shift+W)">×</button>`;
+  tabEl.querySelector('.label').textContent = kind === 'server' ? `▶ ${server?.label || 'dev server'}` : labelFor(project, kind);
   tabEl.onclick = () => activate(id);
   tabEl.onauxclick = e => { if (e.button === 1) closeTab(id); };
   tabEl.querySelector('.close').onclick = e => { e.stopPropagation(); closeTab(id); };
   $('#tabs').appendChild(tabEl);
   draggable(tabEl);
 
-  const tab = { id, project, kind, term, fit, el, tabEl, exited: false, state: 'idle' };
+  const tab = { id, project, kind, term, fit, el, tabEl, exited: false, state: 'idle', server, tail: '' };
   tabs.push(tab);
   new ResizeObserver(() => { if (el.classList.contains('active')) safeFit(tab); }).observe(el);
 
@@ -161,7 +161,7 @@ async function newTab(project, kind = 'claude', focus = true) {
   store.set('lastUsed', lastUsed);
   if (focus || !activeId) activate(id); else renderProjects();
   safeFit(tab);
-  await window.deck.spawn({ id, cwd: project.path, cols: term.cols, rows: term.rows, kind });
+  await window.deck.spawn({ id, cwd: server?.cwd || project.path, project: project.path, cmd: server?.cmd, cols: term.cols, rows: term.rows, kind });
   saveSession();
   return tab;
 }
@@ -217,7 +217,7 @@ function restart(t) {
   t.exited = false;
   t.tabEl.classList.remove('exited');
   t.term.reset();
-  window.deck.spawn({ id: t.id, cwd: t.project.path, cols: t.term.cols, rows: t.term.rows, kind: t.kind });
+  window.deck.spawn({ id: t.id, cwd: t.server?.cwd || t.project.path, project: t.project.path, cmd: t.server?.cmd, cols: t.term.cols, rows: t.term.rows, kind: t.kind });
 }
 
 function safeFit(t) { try { t.fit.fit(); } catch {} }
@@ -239,6 +239,7 @@ function activate(id) {
   $('#title-path').textContent = t ? t.project.path : '';
   renderProjects();
   renderFileTree();
+  showPreviewFor(t?.project || null);
 }
 
 function closeTab(id) {
@@ -248,6 +249,7 @@ function closeTab(id) {
   const [t] = tabs.splice(i, 1);
   if (t.kind === 'file') clearInterval(t.timer); else { window.deck.kill(id); t.term.dispose(); }
   t.el.remove(); t.tabEl.remove();
+  if (t.kind === 'server') serverStopped(t);
   if (activeId === id) activate(tabs[Math.min(i, tabs.length - 1)]?.id ?? null);
   else renderProjects();
   saveSession();
@@ -269,6 +271,7 @@ window.deck.onData((id, data) => {
   const t = tabs.find(x => x.id === id);
   if (!t) return;
   t.term.write(data);
+  if (t.kind !== 'file') sniffUrls(t, data);
 });
 
 // Claude's own hooks report each tab's turns (see hookSettings in main.js): a sent
@@ -284,6 +287,7 @@ function setState(t, state) {
 window.deck.onClaudeEvent((id, event) => {
   const t = tabs.find(x => x.id === id);
   if (t && !t.exited) setState(t, event === 'prompt' ? 'working' : 'done');
+  if (t && event === 'stop') previewMaybeStale(t.project);
 });
 window.addEventListener('focus', () => { const t = activeTab(); if (t?.state === 'done') setState(t, 'idle'); });
 window.deck.onExit((id, code) => {
@@ -292,11 +296,12 @@ window.deck.onExit((id, code) => {
   t.exited = true;
   t.tabEl.classList.add('exited');
   setState(t, 'idle');
+  if (t.kind === 'server') serverStopped(t);
   t.term.write(`\r\n\x1b[90m[exited${code ? ` with code ${code}` : ''}. Press Enter to start again, Ctrl+Shift+W to close.]\x1b[0m\r\n`);
 });
 
 // Open tabs come back (as fresh sessions) next time Deck starts.
-function saveSession() { store.set('session', tabs.filter(t => t.kind !== 'file').map(t => ({ path: t.project.path, kind: t.kind }))); }
+function saveSession() { store.set('session', tabs.filter(t => t.kind === 'claude' || t.kind === 'shell').map(t => ({ path: t.project.path, kind: t.kind }))); }
 
 // ---------- keys ----------
 
@@ -328,6 +333,7 @@ function appKey(e) {
   if (e.ctrlKey && (k === '=' || k === '+')) { setFontSize(fontSize + 1); return true; }
   if (e.ctrlKey && k === '-') { setFontSize(fontSize - 1); return true; }
   if (e.ctrlKey && k === '0') { setFontSize(14); return true; }
+  if (e.ctrlKey && !e.shiftKey && e.key === '\\') { togglePreview(); return true; }
   return false;
 }
 
@@ -694,6 +700,263 @@ $('#qo-input').addEventListener('keydown', e => {
   else if (e.key === 'Escape') { closeQuickOpen(); e.preventDefault(); }
 });
 $('#quickopen').addEventListener('mousedown', e => { if (e.target.id === 'quickopen') closeQuickOpen(); });
+
+
+// ---------- preview: the app you're building, beside the terminal ----------
+// One live page per project (kept alive while you switch tabs), opened by: a URL a dev server prints, the
+// Start button (runs the project's dev script in a server tab), the URL bar, or Claude calling $DECK_PREVIEW.
+
+const pv = {
+  open: store.get('previewOpen', false),
+  width: store.get('previewWidth', 0),
+  urls: store.get('previewUrls', {}),       // project path -> last URL
+  phone: store.get('previewPhone', {}),     // project path -> true when shown at phone width
+  views: new Map(),                         // project path -> { box, wv, url, ready, wcId, failed }
+  seen: new Map(),                          // project path -> Set of local URLs seen in its terminals
+  project: null,
+};
+const LOCAL_URL = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::\d{2,5})?(?:\/[^\s'"`<>)\]]*)?/g;
+const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)/g;
+
+function normUrl(raw) {
+  let u = String(raw || '').trim();
+  if (!u) return '';
+  if (/^[a-z]:[\\/]/i.test(u)) return 'file:///' + u.replace(/\\/g, '/');
+  if (!/^[a-z][\w+.-]*:/i.test(u)) u = (/^(localhost|127\.|\[::1\]|[\w.-]+:\d+)/i.test(u) ? 'http://' : 'https://') + u;
+  return u.replace('://0.0.0.0', '://localhost');
+}
+const pvFor = p => pv.views.get(p.path);
+
+function layoutPreview() {
+  const on = pv.open && !!pv.project;
+  $('#preview').hidden = !on;
+  $('#splitter').hidden = !on;
+  $('#toggle-preview').classList.toggle('on', on);
+  if (on) {
+    const total = $('#work').clientWidth || window.innerWidth;
+    const w = Math.max(320, Math.min(pv.width || Math.round(total * 0.48), total - 320));
+    $('#preview').style.width = w + 'px';
+  }
+  requestAnimationFrame(() => { const t = activeTab(); if (t && t.kind !== 'file') safeFit(t); });
+}
+
+function setPreviewOpen(open) {
+  pv.open = open;
+  store.set('previewOpen', open);
+  layoutPreview();
+  if (open && pv.project) renderPreview();
+}
+function togglePreview() { setPreviewOpen(!pv.open); }
+
+function showPreviewFor(project) {
+  pv.project = project;
+  for (const [path, v] of pv.views) v.box.hidden = !project || path !== project.path;
+  layoutPreview();
+  if (project) renderPreview();
+}
+
+// Navigates this project's page (creating the webview the first time).
+function previewGo(project, raw, { show = true } = {}) {
+  const url = normUrl(raw);
+  if (!url) return;
+  let v = pvFor(project);
+  if (!v) {
+    const box = document.createElement('div');
+    box.className = 'pv-box';
+    const wv = document.createElement('webview');
+    wv.setAttribute('partition', 'persist:preview');
+    wv.setAttribute('allowpopups', '');
+    box.appendChild(wv);
+    $('#pv-stage').appendChild(box);
+    v = { box, wv, url, ready: false, failed: null, stale: false };
+    pv.views.set(project.path, v);
+    const nav = e => {
+      if (e.isMainFrame === false) return;
+      v.url = e.url; v.failed = null;
+      pv.urls[project.path] = e.url; store.set('previewUrls', pv.urls);
+      if (pv.project?.path === project.path) renderPreview();
+    };
+    wv.addEventListener('did-navigate', nav);
+    wv.addEventListener('did-navigate-in-page', nav);
+    wv.addEventListener('dom-ready', () => {
+      v.ready = true;
+      v.wcId = wv.getWebContentsId();
+      window.deck.previewAttached(project.path, v.wcId);
+      if (pv.project?.path === project.path) renderPreview();
+    });
+    wv.addEventListener('did-fail-load', e => {
+      if (!e.isMainFrame || e.errorCode === -3) return;   // -3: aborted by a newer navigation
+      v.failed = { url: e.validatedURL, why: e.errorDescription, code: e.errorCode };
+      if (pv.project?.path === project.path) renderPreview();
+      // A dev server that is still starting: keep trying for a bit.
+      if (e.errorCode === -102 && (v.retries = (v.retries || 0) + 1) < 40) setTimeout(() => { if (v.failed) wv.loadURL(v.failed.url).catch(() => {}); }, 1500);
+    });
+    wv.addEventListener('did-start-loading', () => { $('#pv-reload').classList.add('busy'); });
+    wv.addEventListener('did-stop-loading', () => { $('#pv-reload').classList.remove('busy'); });
+    v.box.hidden = pv.project?.path !== project.path;
+    wv.src = url;
+  } else {
+    v.retries = 0; v.failed = null;
+    if (v.ready) v.wv.loadURL(url).catch(() => {}); else v.wv.src = url;
+  }
+  v.url = url; v.stale = false;
+  pv.urls[project.path] = url; store.set('previewUrls', pv.urls);
+  if (show && !pv.open) setPreviewOpen(true);
+  if (pv.project?.path === project.path) renderPreview();
+}
+
+async function renderPreview() {
+  const p = pv.project;
+  if (!p || !pv.open) return;
+  const v = pvFor(p);
+  // Coming back to a project whose page isn't loaded yet in this run: reopen the last URL.
+  if (!v && pv.urls[p.path]) return previewGo(p, pv.urls[p.path], { show: false });
+  $('#pv-stage').classList.toggle('phone', !!pv.phone[p.path]);
+  $('#pv-device').classList.toggle('on', !!pv.phone[p.path]);
+  if (document.activeElement !== $('#pv-url')) $('#pv-url').value = v?.url || '';
+  $('#pv-back').disabled = !v?.ready || !v.wv.canGoBack();
+  $('#pv-fwd').disabled = !v?.ready || !v.wv.canGoForward();
+  $('#pv-reload').classList.toggle('stale', !!v?.stale);
+  $('#pv-reload').title = v?.stale ? 'Claude finished. Reload to see the latest (Ctrl+R)' : 'Reload (Ctrl+R)';
+  const seen = [...(pv.seen.get(p.path) || [])];
+  $('#pv-seen').innerHTML = seen.map(u => `<option value="${esc(u)}">`).join('');
+  const note = $('#pv-note');
+  const server = tabs.find(t => t.kind === 'server' && t.project.path === p.path && !t.exited);
+  if (v?.failed) {
+    note.hidden = false;
+    note.innerHTML = `<span></span>${server ? '' : '<button data-act="start">Start dev server</button>'}<button data-act="retry">Retry</button>`;
+    note.querySelector('span').textContent = v.failed.code === -102
+      ? `Nothing is running at ${new URL(v.failed.url).host}${server ? ' yet. The server is starting…' : '.'}`
+      : `Couldn't load ${v.failed.url}: ${v.failed.why}`;
+  } else note.hidden = true;
+  const empty = !v;
+  $('#pv-empty').hidden = !empty;
+  if (empty) {
+    const dev = await detectFor(p);
+    if (pv.project !== p) return;
+    const btn = $('#pv-start');
+    btn.hidden = !dev || !!server;
+    if (dev) btn.innerHTML = `<span class="play">▶</span> ${dev.file ? 'Open' : 'Start'} <code></code>`, btn.querySelector('code').textContent = dev.label;
+    $('#pv-found').innerHTML = '';
+    for (const u of seen.slice(-5).reverse()) {
+      const b = document.createElement('button');
+      b.className = 'found'; b.textContent = u;
+      b.onclick = () => previewGo(p, u);
+      $('#pv-found').appendChild(b);
+    }
+    if (server) $('#pv-found').insertAdjacentHTML('afterbegin', '<div class="waiting">Dev server starting… the page opens when it prints its URL.</div>');
+  }
+}
+
+const detected = new Map();
+async function detectFor(p) {
+  if (!detected.has(p.path)) detected.set(p.path, await window.deck.detectDev(p.path));
+  return detected.get(p.path);
+}
+
+async function startServer(p) {
+  const dev = await detectFor(p);
+  if (!dev) return;
+  if (dev.file) return previewGo(p, dev.file);
+  const running = tabs.find(t => t.kind === 'server' && t.project.path === p.path && !t.exited);
+  if (running) return;
+  const keep = activeId;
+  await newTab(p, 'server', false, dev);
+  if (keep) activate(keep);
+  setPreviewOpen(true);
+}
+function serverStopped(t) { if (pv.project?.path === t.project.path) renderPreview(); }
+
+// Local URLs printed in any terminal of a project become suggestions; the first one a server or shell
+// prints opens automatically when the preview has nothing loaded (or is showing a dead page).
+function sniffUrls(t, data) {
+  t.tail = (t.tail + data.replace(ANSI, '')).slice(-600);
+  const found = t.tail.match(LOCAL_URL);
+  if (!found) return;
+  const set = pv.seen.get(t.project.path) || new Set();
+  pv.seen.set(t.project.path, set);
+  let fresh = null;
+  for (let u of found) {
+    u = normUrl(u.replace(/[.,;:]+$/, ''));
+    if (!/:\d+/.test(u) || set.has(u)) continue;
+    set.add(u); fresh = fresh || u;
+  }
+  t.tail = t.tail.slice(-80);   // don't match the same text twice
+  if (!fresh) return;
+  const v = pvFor(t.project);
+  if ((t.kind === 'server' || t.kind === 'shell') && (!v || v.failed)) previewGo(t.project, fresh, { show: t.kind === 'server' || pv.open });
+  else if (pv.project?.path === t.project.path) renderPreview();
+}
+
+// Claude finished a turn: mark reload (dev servers with hot reload already updated the page).
+function previewMaybeStale(project) {
+  const v = pvFor(project);
+  if (!v) return;
+  v.stale = true;
+  if (pv.project?.path === project.path) renderPreview();
+}
+
+window.deck.onPreviewOpen((id, url) => {
+  const t = tabs.find(x => x.id === id);
+  const p = t?.project || pv.project;
+  if (!p) return;
+  if (t && activeTab()?.project.path !== p.path) activate(t.id);
+  if (url) previewGo(p, url); else { setPreviewOpen(true); showPreviewFor(p); }
+});
+window.deck.onPreviewKey(k => { if (k === 'toggle') togglePreview(); else cycle(k === 'prev' ? -1 : 1); });
+
+$('#toggle-preview').onclick = togglePreview;
+$('#pv-close').onclick = () => setPreviewOpen(false);
+$('#pv-back').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.wv.canGoBack()) v.wv.goBack(); };
+$('#pv-fwd').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.wv.canGoForward()) v.wv.goForward(); };
+$('#pv-reload').onclick = () => {
+  const v = pv.project && pvFor(pv.project);
+  if (!v) return;
+  v.stale = false;
+  if (v.failed) previewGo(pv.project, v.failed.url); else v.wv.reload();
+  renderPreview();
+};
+$('#pv-device').onclick = () => {
+  if (!pv.project) return;
+  pv.phone[pv.project.path] = !pv.phone[pv.project.path];
+  store.set('previewPhone', pv.phone);
+  renderPreview();
+};
+$('#pv-devtools').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.wcId) window.deck.previewDevtools(v.wcId); };
+$('#pv-external').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.url) window.deck.openExternal(v.url); };
+$('#pv-url').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && pv.project) { previewGo(pv.project, $('#pv-url').value); e.target.blur(); }
+  else if (e.key === 'Escape') { e.target.blur(); renderPreview(); }
+});
+$('#pv-url').addEventListener('focus', e => e.target.select());
+$('#pv-start').onclick = () => pv.project && startServer(pv.project);
+$('#pv-note').addEventListener('click', e => {
+  const act = e.target.dataset?.act;
+  const v = pv.project && pvFor(pv.project);
+  if (act === 'start') startServer(pv.project);
+  else if (act === 'retry' && v?.failed) previewGo(pv.project, v.failed.url);
+});
+
+// Drag the divider to resize; the webview would swallow the pointer, so a shield covers it while dragging.
+$('#splitter').addEventListener('pointerdown', down => {
+  down.preventDefault();
+  const work = $('#work').getBoundingClientRect();
+  document.body.classList.add('resizing');
+  const move = e => {
+    pv.width = Math.round(Math.max(320, Math.min(work.right - e.clientX, work.width - 320)));
+    $('#preview').style.width = pv.width + 'px';
+  };
+  const up = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    document.body.classList.remove('resizing');
+    store.set('previewWidth', pv.width);
+    const t = activeTab(); if (t && t.kind !== 'file') safeFit(t);
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+});
+window.addEventListener('resize', layoutPreview);
 
 // ---------- start ----------
 

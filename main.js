@@ -1,5 +1,5 @@
 // Deck: a project list and terminal tabs, each tab running Claude Code.
-const { app, BrowserWindow, ipcMain, clipboard, shell, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, clipboard, shell, dialog, webContents } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -14,6 +14,8 @@ const SHELL = 'powershell.exe';
 // Several Claude tabs usually share one project folder, so each is told how to commit, push and deploy without
 // taking the others' half-finished edits with it (see parallel.md).
 const PARALLEL_RULES = path.join(__dirname, 'parallel.md');
+// ...and that a live preview sits next to its terminal, with $DECK_PREVIEW to drive it (see preview.md).
+const PREVIEW_RULES = path.join(__dirname, 'preview.md');
 
 if (!process.env.DECK_SHOT && !app.requestSingleInstanceLock()) app.quit();
 
@@ -30,7 +32,14 @@ function createWindow() {
     autoHideMenuBar: true,
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: '#1f1f1f', symbolColor: '#cccccc', height: 35 },
-    webPreferences: { preload: path.join(__dirname, 'preload.js') },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), webviewTag: true },
+  });
+  // The preview pane is a <webview>: a plain web page, never Node or Deck's preload.
+  win.webContents.on('will-attach-webview', (_e, prefs, params) => {
+    delete prefs.preload;
+    prefs.nodeIntegration = false;
+    prefs.contextIsolation = true;
+    if (!/^(https?|file):/i.test(params.src || 'about:blank') && params.src !== 'about:blank') params.src = 'about:blank';
   });
   win.loadFile(path.join(__dirname, 'ui', 'index.html'));
   if (process.env.DECK_SHOT) win.webContents.on('console-message', e => console.log('RENDERER', e.message));
@@ -52,6 +61,18 @@ if (process.env.DECK_SHOT) {
     await win.webContents.executeJavaScript(`(projects.find(p => p.name === ${name}) ? openProject(projects.find(p => p.name === ${name})) : document.querySelector('#projects li').click())`);
     await wait(Number(process.env.DECK_PRE || 9000));
     await win.webContents.executeJavaScript(`window.__ev = []; window.deck.onClaudeEvent((id, e) => window.__ev.push(e + '@' + Math.round(performance.now()))); 0`);
+    // DECK_CURL=preview?url=…: call this Deck's own preview endpoint as the first tab, like Claude would with curl.
+    if (process.env.DECK_CURL) {
+      const port = await hookPort;
+      const tid = await win.webContents.executeJavaScript('activeId');
+      const body = await new Promise(res => http.get(`http://127.0.0.1:${port}/${HOOK_TOKEN}/${tid}/${process.env.DECK_CURL}`, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => res(`${r.statusCode} ${b}`)); }).on('error', e => res(String(e))));
+      console.log('DECK_CURL', body);
+      await wait(Number(process.env.DECK_CURLWAIT || 6000));
+      if (process.env.DECK_CURL2) {
+        const b2 = await new Promise(res => http.get(`http://127.0.0.1:${port}/${HOOK_TOKEN}/${tid}/${process.env.DECK_CURL2}`, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => res(`${r.statusCode} ${b}`)); }).on('error', e => res(String(e))));
+        console.log('DECK_CURL2', b2);
+      }
+    }
     if (process.env.DECK_TYPE) {
       await win.webContents.executeJavaScript(`window.deck.write(activeId, ${JSON.stringify(process.env.DECK_TYPE)})`);
       await wait(400);
@@ -63,7 +84,10 @@ if (process.env.DECK_SHOT) {
       console.log('DECK_JS', await win.webContents.executeJavaScript(process.env.DECK_JS));
       await wait(Number(process.env.DECK_JSWAIT || 1500));
     }
-    fs.writeFileSync(process.env.DECK_SHOT, (await win.webContents.capturePage()).toPNG());
+    for (let i = 0; i < 4; i++) {
+      try { fs.writeFileSync(process.env.DECK_SHOT, (await win.webContents.capturePage()).toPNG()); console.log('DECK_SHOT ok'); break; }
+      catch (err) { console.log('DECK_SHOT capture failed', i, String(err)); await wait(1000); }
+    }
     app.quit();
   });
 }
@@ -192,12 +216,107 @@ function cleanEnv() {
 const HOOK_TOKEN = crypto.randomBytes(12).toString('hex');
 const HOOK_DIR = path.join(os.tmpdir(), 'deck-hooks');
 const CURL = 'C:/Windows/System32/curl.exe';
-const hookServer = http.createServer((req, res) => {
-  const [, token, id, event] = (req.url || '').split('/');
-  if (token === HOOK_TOKEN && win && ['prompt', 'stop', 'notify'].includes(event)) {
+const hookServer = http.createServer(async (req, res) => {
+  const u = new URL(req.url || '/', 'http://x');
+  const [, token, id, event] = u.pathname.split('/');
+  if (token !== HOOK_TOKEN || !win) return res.writeHead(204).end();
+  if (['prompt', 'stop', 'notify'].includes(event)) {
     win.webContents.send('claude:event', id, event);
+    return res.writeHead(204).end();
   }
-  res.writeHead(204).end();
+  const text = (code, body) => res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8' }).end(body + '\n');
+  try {
+    if (event === 'preview') {
+      win.webContents.send('preview:open', id, u.searchParams.get('url') || '');
+      return text(200, u.searchParams.get('url') ? `Opened in the preview: ${u.searchParams.get('url')}` : 'Preview shown.');
+    }
+    const project = tabProject.get(id);
+    if (event === 'shot' || event === 'console') {
+      const wc = project && previewWc.get(project.toLowerCase());
+      if (!wc || wc.isDestroyed()) return text(404, 'No preview is open for this project yet. Open one with /preview?url=…');
+      if (event === 'console') {
+        const onlyBad = u.searchParams.get('errors') === '1';
+        const lines = (consoleLog.get(wc.id) || []).filter(l => !onlyBad || /^(error|warning)/.test(l));
+        return text(200, `${wc.getURL()}\n${lines.slice(-80).join('\n') || '(no console output)'}`);
+      }
+      win.webContents.send('preview:open', id, '');
+      await new Promise(r => setTimeout(r, 500));
+      const img = await wc.capturePage();
+      if (img.isEmpty()) return text(500, 'The preview has nothing on screen to capture.');
+      const dir = path.join(os.tmpdir(), 'deck-shots');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, `preview-${Date.now()}.png`);
+      fs.writeFileSync(file, img.toPNG());
+      return text(200, `${file}\n${wc.getURL()}`);
+    }
+  } catch (err) { return text(500, String(err.message || err)); }
+  res.writeHead(404).end();
+});
+
+// ---------- preview pane ----------
+
+const tabProject = new Map();   // tab id -> project folder (for /shot and /console)
+const previewWc = new Map();    // project folder (lowercase) -> the preview's webContents
+const consoleLog = new Map();   // webContents id -> recent console lines
+const CONSOLE_LEVELS = ['debug', 'info', 'warning', 'error'];
+
+ipcMain.on('preview:attached', (_e, project, wcId) => {
+  const wc = webContents.fromId(wcId);
+  if (wc) previewWc.set(String(project).toLowerCase(), wc);
+});
+
+app.on('web-contents-created', (_e, wc) => {
+  if (wc.getType() !== 'webview') return;
+  // Links that open a new window: local ones stay in the pane, everything else goes to the real browser.
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url)) wc.loadURL(url);
+    else if (/^https?:/i.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  wc.on('console-message', e => {
+    const lv = typeof e.level === 'string' ? e.level : CONSOLE_LEVELS[e.level] || 'info';
+    const msg = e.message;
+    const src = e.sourceId, ln = e.lineNumber;
+    const buf = consoleLog.get(wc.id) || [];
+    buf.push(`${lv}: ${msg}${src ? ` (${String(src).replace(/^.*\//, '')}:${ln})` : ''}`);
+    if (buf.length > 200) buf.splice(0, buf.length - 200);
+    consoleLog.set(wc.id, buf);
+  });
+  wc.on('did-start-navigation', (_ev, _url, inPage, isMain) => { if (isMain && !inPage) consoleLog.set(wc.id, []); });
+  wc.on('destroyed', () => consoleLog.delete(wc.id));
+  // Keys pressed while the page has focus: Deck's own shortcuts still work.
+  wc.on('before-input-event', (ev, input) => {
+    if (input.type !== 'keyDown') return;
+    const k = input.key.toLowerCase();
+    if (input.control && k === '\\') { ev.preventDefault(); win?.webContents.send('preview:key', 'toggle'); }
+    else if ((input.control && k === 'r') || k === 'f5') { ev.preventDefault(); wc.reload(); }
+    else if (k === 'f12') { ev.preventDefault(); wc.openDevTools({ mode: 'detach' }); }
+    else if (input.control && k === 'tab') { ev.preventDefault(); win?.webContents.send('preview:key', input.shift ? 'prev' : 'next'); }
+  });
+});
+
+ipcMain.on('preview:devtools', (_e, wcId) => webContents.fromId(wcId)?.openDevTools({ mode: 'detach' }));
+ipcMain.on('preview:external', (_e, url) => { if (/^(https?|file):/i.test(url)) shell.openExternal(url); });
+
+// What would serve this project: a package.json dev script (root or a usual subfolder), Django, or a plain index.html.
+ipcMain.handle('preview:detect', (_e, root) => {
+  const has = (...p) => fs.existsSync(path.join(...p));
+  for (const sub of ['', 'web', 'app', 'frontend', 'client', 'site', 'apps/web', 'packages/web']) {
+    const dir = path.join(root, sub);
+    let pkg;
+    try { pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch { continue; }
+    const scripts = pkg.scripts || {};
+    const script = ['dev', 'start', 'serve'].find(k => scripts[k] && !/\belectron\b/.test(scripts[k]));
+    if (!script) continue;
+    const pm = has(dir, 'pnpm-lock.yaml') || has(root, 'pnpm-lock.yaml') ? 'pnpm'
+      : has(dir, 'yarn.lock') || has(root, 'yarn.lock') ? 'yarn'
+      : has(dir, 'bun.lockb') || has(dir, 'bun.lock') ? 'bun' : 'npm';
+    const cmd = pm === 'npm' ? `npm run ${script}` : `${pm} ${script}`;
+    return { cmd, cwd: dir, label: sub ? `${cmd} in ${sub.replace(/\\/g, '/')}/` : cmd };
+  }
+  if (has(root, 'manage.py')) return { cmd: 'python manage.py runserver', cwd: root, label: 'python manage.py runserver' };
+  if (has(root, 'index.html')) return { file: 'file:///' + path.join(root, 'index.html').replace(/\\/g, '/'), label: 'index.html' };
+  return null;
 });
 const hookPort = new Promise(res => hookServer.listen(0, '127.0.0.1', () => res(hookServer.address().port)));
 
@@ -227,17 +346,36 @@ const nextSpawnSlot = () => {
   return slot;
 };
 
-ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind }) => {
+// One file for --append-system-prompt-file: the parallel rules plus the preview instructions.
+function systemPromptFile() {
+  const file = path.join(HOOK_DIR, `${process.pid}-prompt.md`);
+  if (!fs.existsSync(file)) {
+    fs.mkdirSync(HOOK_DIR, { recursive: true });
+    fs.writeFileSync(file, [PARALLEL_RULES, PREVIEW_RULES].map(f => fs.readFileSync(f, 'utf8')).join('\n'));
+  }
+  return file;
+}
+
+ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind, cmd, project }) => {
   await nextSpawnSlot();
-  const [file, args] = kind === 'shell'
-    ? [SHELL, ['-NoLogo']]
-    : [CLAUDE, ['--dangerously-skip-permissions', '--settings', await hookSettings(id), '--append-system-prompt-file', PARALLEL_RULES]];
+  const env = cleanEnv();
+  tabProject.set(id, project || cwd);
+  let file, args;
+  if (kind === 'shell') [file, args] = [SHELL, ['-NoLogo']];
+  else if (kind === 'server') {
+    // The dev server runs in its own tab so its logs (and errors) stay visible; -NoExit keeps the tab when it stops.
+    [file, args] = [SHELL, ['-NoLogo', '-NoExit', '-Command', String(cmd || '')]];
+    env.BROWSER = 'none';
+  } else {
+    [file, args] = [CLAUDE, ['--dangerously-skip-permissions', '--settings', await hookSettings(id), '--append-system-prompt-file', systemPromptFile()]];
+    env.DECK_PREVIEW = `http://127.0.0.1:${await hookPort}/${HOOK_TOKEN}/${id}`;
+  }
   const p = pty.spawn(file, args, {
     name: 'xterm-256color',
     cwd,
     cols: cols || 120,
     rows: rows || 30,
-    env: cleanEnv(),
+    env,
   });
   terms.set(id, p);
   p.onData(data => win && win.webContents.send('pty:data', id, data));

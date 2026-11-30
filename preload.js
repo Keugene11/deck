@@ -20,4 +20,10 @@ contextBridge.exposeInMainWorld('deck', {
   writeFile: (file, text) => ipcRenderer.invoke('files:write', file, text),
   readClipboard: () => ipcRenderer.invoke('clip:read'),
   writeClipboard: text => ipcRenderer.send('clip:write', text),
+  detectDev: root => ipcRenderer.invoke('preview:detect', root),
+  previewAttached: (project, wcId) => ipcRenderer.send('preview:attached', project, wcId),
+  previewDevtools: wcId => ipcRenderer.send('preview:devtools', wcId),
+  openExternal: url => ipcRenderer.send('preview:external', url),
+  onPreviewOpen: fn => ipcRenderer.on('preview:open', (_e, id, url) => fn(id, url)),
+  onPreviewKey: fn => ipcRenderer.on('preview:key', (_e, key) => fn(key)),
 });

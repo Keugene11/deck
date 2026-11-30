@@ -28,7 +28,9 @@
         <div id="tabs"></div>
         <button id="new-tab" title="New Claude tab in this project (Ctrl+Shift+T)">+</button>
         <button id="new-shell" title="New PowerShell tab in this project (Ctrl+Shift+`)">&gt;_</button>
+        <button id="toggle-preview" title="Show/hide the preview (Ctrl+\)"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M9 2.5v11"/></svg><span>Preview</span></button>
       </div>
+      <div id="work">
       <div id="terminals">
         <div id="empty">
           <div class="big">Pick a project on the left</div>
@@ -45,8 +47,32 @@
             <tr><td>Ctrl+P</td><td>Go to file</td></tr>
             <tr><td>Ctrl+S</td><td>Save the open file</td></tr>
             <tr><td>Ctrl+= / Ctrl+-</td><td>Font size</td></tr>
+            <tr><td>Ctrl+\</td><td>Show/hide the preview</td></tr>
           </table>
         </div>
+      </div>
+      <div id="splitter" hidden></div>
+      <section id="preview" hidden>
+        <div class="pv-bar">
+          <button id="pv-back" title="Back">&#8249;</button>
+          <button id="pv-fwd" title="Forward">&#8250;</button>
+          <button id="pv-reload" title="Reload (Ctrl+R)">&#8635;</button>
+          <input id="pv-url" spellcheck="false" placeholder="localhost:3000" list="pv-seen">
+          <datalist id="pv-seen"></datalist>
+          <button id="pv-device" title="Phone width (390px)"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="4.5" y="1.5" width="7" height="13" rx="1.5"/><path d="M7 12.5h2"/></svg></button>
+          <button id="pv-devtools" title="DevTools (F12)">{ }</button>
+          <button id="pv-external" title="Open in your browser">&#8599;</button>
+          <button id="pv-close" title="Hide the preview (Ctrl+\)">&times;</button>
+        </div>
+        <div id="pv-note" hidden></div>
+        <div id="pv-stage"></div>
+        <div id="pv-empty">
+          <div class="big">Nothing to preview yet</div>
+          <button id="pv-start" hidden></button>
+          <div id="pv-found"></div>
+          <div class="hint">Type a URL above, or ask Claude to show you something: every Claude tab can open pages here.</div>
+        </div>
+      </section>
       </div>
     </section>
   </div>
