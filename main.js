@@ -62,9 +62,11 @@ if (process.env.DECK_SHOT) {
     await wait(Number(process.env.DECK_PRE || 9000));
     await win.webContents.executeJavaScript(`window.__ev = []; window.deck.onClaudeEvent((id, e) => window.__ev.push(e + '@' + Math.round(performance.now()))); 0`);
     // DECK_CURL=preview?url=…: call this Deck's own preview endpoint as the first tab, like Claude would with curl.
+    // DECK_SETUP: JS to run first (e.g. open a background tab); DECK_CURLTAB: JS giving the calling tab's id.
+    if (process.env.DECK_SETUP) { await win.webContents.executeJavaScript(process.env.DECK_SETUP); await wait(2000); }
     if (process.env.DECK_CURL) {
       const port = await hookPort;
-      const tid = await win.webContents.executeJavaScript('activeId');
+      const tid = await win.webContents.executeJavaScript(process.env.DECK_CURLTAB || 'activeId');
       const body = await new Promise(res => http.get(`http://127.0.0.1:${port}/${HOOK_TOKEN}/${tid}/${process.env.DECK_CURL}`, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => res(`${r.statusCode} ${b}`)); }).on('error', e => res(String(e))));
       console.log('DECK_CURL', body);
       await wait(Number(process.env.DECK_CURLWAIT || 6000));
@@ -239,15 +241,18 @@ const hookServer = http.createServer(async (req, res) => {
         const lines = (consoleLog.get(wc.id) || []).filter(l => !onlyBad || /^(error|warning)/.test(l));
         return text(200, `${wc.getURL()}\n${lines.slice(-80).join('\n') || '(no console output)'}`);
       }
+      // A tab whose project isn't on screen must never pull Deck over to it (that's what made tabs
+      // "randomly switch" while background Claude sessions checked their work): shoot it offscreen.
+      if (String(project).toLowerCase() !== activeProject) {
+        const img = await offscreenShot(wc.getURL());
+        if (!img || img.isEmpty()) return text(500, 'Could not render the preview in the background.');
+        return text(200, `${saveShot(img)}\n${wc.getURL()}\n(rendered in the background: this project isn't on screen right now)`);
+      }
       win.webContents.send('preview:open', id, '');
       await new Promise(r => setTimeout(r, 500));
       const img = await wc.capturePage();
       if (img.isEmpty()) return text(500, 'The preview has nothing on screen to capture.');
-      const dir = path.join(os.tmpdir(), 'deck-shots');
-      fs.mkdirSync(dir, { recursive: true });
-      const file = path.join(dir, `preview-${Date.now()}.png`);
-      fs.writeFileSync(file, img.toPNG());
-      return text(200, `${file}\n${wc.getURL()}`);
+      return text(200, `${saveShot(img)}\n${wc.getURL()}`);
     }
   } catch (err) { return text(500, String(err.message || err)); }
   res.writeHead(404).end();
@@ -256,6 +261,31 @@ const hookServer = http.createServer(async (req, res) => {
 // ---------- preview pane ----------
 
 const tabProject = new Map();   // tab id -> project folder (for /shot and /console)
+let activeProject = '';         // project folder (lowercase) of the tab on screen
+ipcMain.on('deck:active', (_e, project) => { activeProject = String(project || '').toLowerCase(); });
+
+function saveShot(img) {
+  const dir = path.join(os.tmpdir(), 'deck-shots');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `preview-${Date.now()}.png`);
+  fs.writeFileSync(file, img.toPNG());
+  return file;
+}
+
+// Renders a URL in a hidden window (same session as the pane, so sign-ins carry over) and captures it.
+async function offscreenShot(url) {
+  if (!/^(https?|file):/i.test(url || '')) return null;
+  const w = new BrowserWindow({
+    show: false, width: 1280, height: 800,
+    webPreferences: { offscreen: true, partition: 'persist:preview', sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  try {
+    await Promise.race([w.loadURL(url).catch(() => {}), new Promise(r => setTimeout(r, 15000))]);
+    await new Promise(r => setTimeout(r, 1200));   // let client-side rendering settle
+    return await w.webContents.capturePage();
+  } finally { w.destroy(); }
+}
 const previewWc = new Map();    // project folder (lowercase) -> the preview's webContents
 const consoleLog = new Map();   // webContents id -> recent console lines
 const CONSOLE_LEVELS = ['debug', 'info', 'warning', 'error'];

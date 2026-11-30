@@ -237,6 +237,8 @@ function activate(id) {
     t.tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   $('#title-path').textContent = t ? t.project.path : '';
+  window.deck.setActive(t?.project.path || '');
+  for (const x of tabs) if (t && x.project.path === t.project.path) x.tabEl.classList.remove('pv-ready');
   renderProjects();
   renderFileTree();
   showPreviewFor(t?.project || null);
@@ -906,7 +908,13 @@ window.deck.onPreviewOpen((id, url) => {
   const t = tabs.find(x => x.id === id);
   const p = t?.project || pv.project;
   if (!p) return;
-  if (t && activeTab()?.project.path !== p.path) activate(t.id);
+  // Never switch tabs for this: background Claude sessions call it all the time. A project that isn't
+  // on screen loads its page quietly and its tab gets a marker; you see it when you go there.
+  if (activeTab() && activeTab().project.path !== p.path) {
+    if (url) previewGo(p, url, { show: false });
+    if (t) t.tabEl.classList.add('pv-ready');
+    return;
+  }
   if (url) previewGo(p, url); else { setPreviewOpen(true); showPreviewFor(p); }
 });
 window.deck.onPreviewKey(k => {

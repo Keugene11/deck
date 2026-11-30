@@ -209,3 +209,5 @@ body.pv-full #editor { flex: 1; }
 #pv-found { display: flex; flex-direction: column; gap: 6px; align-items: center; }
 #pv-found .found { font-family: Consolas, monospace; font-size: 12px; color: #4fc1ff; padding: 3px 8px; border-radius: 4px; }
 #pv-found .waiting { font-size: 12px; color: var(--working); }
+/* A background tab's Claude updated its preview: a small marker instead of stealing focus. */
+.tab.pv-ready .label::after { content: ' \25CF'; color: var(--accent); font-size: 9px; vertical-align: middle; }
