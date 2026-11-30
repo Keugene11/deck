@@ -334,6 +334,8 @@ function appKey(e) {
   if (e.ctrlKey && k === '-') { setFontSize(fontSize - 1); return true; }
   if (e.ctrlKey && k === '0') { setFontSize(14); return true; }
   if (e.ctrlKey && !e.shiftKey && e.key === '\\') { togglePreview(); return true; }
+  if (e.key === 'F11') { setPreviewFull(!pv.full); return true; }
+  if (e.key === 'Escape' && pv.full) { setPreviewFull(false); return true; }
   return false;
 }
 
@@ -710,7 +712,8 @@ const pv = {
   open: store.get('previewOpen', false),
   width: store.get('previewWidth', 0),
   urls: store.get('previewUrls', {}),       // project path -> last URL
-  phone: store.get('previewPhone', {}),     // project path -> true when shown at phone width
+  phone: store.get('previewPhone', {}),     // project path -> true when shown at phone width, else PC (1280px, scaled)
+  full: false,                              // preview filling the whole window
   views: new Map(),                         // project path -> { box, wv, url, ready, wcId, failed }
   seen: new Map(),                          // project path -> Set of local URLs seen in its terminals
   project: null,
@@ -737,7 +740,7 @@ function layoutPreview() {
     const w = Math.max(320, Math.min(pv.width || Math.round(total * 0.48), total - 320));
     $('#preview').style.width = w + 'px';
   }
-  requestAnimationFrame(() => { const t = activeTab(); if (t && t.kind !== 'file') safeFit(t); });
+  requestAnimationFrame(() => { fitViewport(); const t = activeTab(); if (t && t.kind !== 'file') safeFit(t); });
 }
 
 function setPreviewOpen(open) {
@@ -811,8 +814,11 @@ async function renderPreview() {
   const v = pvFor(p);
   // Coming back to a project whose page isn't loaded yet in this run: reopen the last URL.
   if (!v && pv.urls[p.path]) return previewGo(p, pv.urls[p.path], { show: false });
-  $('#pv-stage').classList.toggle('phone', !!pv.phone[p.path]);
-  $('#pv-device').classList.toggle('on', !!pv.phone[p.path]);
+  const phone = !!pv.phone[p.path];
+  $('#pv-stage').classList.toggle('phone', phone);
+  $('#pv-stage').classList.toggle('pc', !phone);
+  for (const b of document.querySelectorAll('#pv-mode button')) b.classList.toggle('on', (b.dataset.mode === 'phone') === phone);
+  fitViewport();
   if (document.activeElement !== $('#pv-url')) $('#pv-url').value = v?.url || '';
   $('#pv-back').disabled = !v?.ready || !v.wv.canGoBack();
   $('#pv-fwd').disabled = !v?.ready || !v.wv.canGoForward();
@@ -903,10 +909,15 @@ window.deck.onPreviewOpen((id, url) => {
   if (t && activeTab()?.project.path !== p.path) activate(t.id);
   if (url) previewGo(p, url); else { setPreviewOpen(true); showPreviewFor(p); }
 });
-window.deck.onPreviewKey(k => { if (k === 'toggle') togglePreview(); else cycle(k === 'prev' ? -1 : 1); });
+window.deck.onPreviewKey(k => {
+  if (k === 'toggle') togglePreview();
+  else if (k === 'full') setPreviewFull(!pv.full);
+  else if (k === 'exit-full') { if (pv.full) setPreviewFull(false); }
+  else cycle(k === 'prev' ? -1 : 1);
+});
 
 $('#toggle-preview').onclick = togglePreview;
-$('#pv-close').onclick = () => setPreviewOpen(false);
+$('#pv-close').onclick = () => { setPreviewFull(false); setPreviewOpen(false); };
 $('#pv-back').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.wv.canGoBack()) v.wv.goBack(); };
 $('#pv-fwd').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.wv.canGoForward()) v.wv.goForward(); };
 $('#pv-reload').onclick = () => {
@@ -916,12 +927,44 @@ $('#pv-reload').onclick = () => {
   if (v.failed) previewGo(pv.project, v.failed.url); else v.wv.reload();
   renderPreview();
 };
-$('#pv-device').onclick = () => {
-  if (!pv.project) return;
-  pv.phone[pv.project.path] = !pv.phone[pv.project.path];
+$('#pv-mode').onclick = e => {
+  const mode = e.target.closest('button')?.dataset.mode;
+  if (!mode || !pv.project) return;
+  pv.phone[pv.project.path] = mode === 'phone';
   store.set('previewPhone', pv.phone);
   renderPreview();
 };
+
+// PC mode: lay the page out at a real desktop width and scale it to the pane, so a narrow pane still shows
+// the desktop site instead of its tablet breakpoint. Phone mode clears it (CSS gives the 390px frame).
+function fitViewport() {
+  const PC_WIDTH = 1280;
+  const stage = $('#pv-stage');
+  const pc = stage.classList.contains('pc');
+  for (const [, v] of pv.views) {
+    const s = v.wv.style;
+    const W = stage.clientWidth, H = stage.clientHeight;
+    const scale = pc && W ? W / PC_WIDTH : 1;
+    // Pane at least desktop-wide (or phone mode): the page just fills it, no fixed size.
+    if (scale >= 1) { s.width = s.height = s.transform = s.flex = ''; continue; }
+    s.flex = 'none';
+    s.width = PC_WIDTH + 'px';
+    s.height = Math.round(H / scale) + 'px';
+    s.transform = `scale(${scale})`;
+  }
+}
+new ResizeObserver(fitViewport).observe($('#pv-stage'));
+
+function setPreviewFull(on) {
+  if (on && !pv.open) setPreviewOpen(true);
+  pv.full = on && pv.open && !!pv.project;
+  document.body.classList.toggle('pv-full', pv.full);
+  $('#pv-full').classList.toggle('on', pv.full);
+  $('#pv-full').title = pv.full ? 'Exit fullscreen (F11 or Esc)' : 'Fullscreen (F11)';
+  $('#pv-full').innerHTML = pv.full ? '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M6 2v4H2M10 2v4h4M6 14v-4H2M10 14v-4h4"/></svg>' : '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>';
+  layoutPreview();
+}
+$('#pv-full').onclick = () => setPreviewFull(!pv.full);
 $('#pv-devtools').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.wcId) window.deck.previewDevtools(v.wcId); };
 $('#pv-external').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.url) window.deck.openExternal(v.url); };
 $('#pv-url').addEventListener('keydown', e => {
@@ -945,12 +988,14 @@ $('#splitter').addEventListener('pointerdown', down => {
   const move = e => {
     pv.width = Math.round(Math.max(320, Math.min(work.right - e.clientX, work.width - 320)));
     $('#preview').style.width = pv.width + 'px';
+    fitViewport();
   };
   const up = () => {
     window.removeEventListener('pointermove', move);
     window.removeEventListener('pointerup', up);
     document.body.classList.remove('resizing');
     store.set('previewWidth', pv.width);
+    fitViewport();
     const t = activeTab(); if (t && t.kind !== 'file') safeFit(t);
   };
   window.addEventListener('pointermove', move);

@@ -289,6 +289,9 @@ app.on('web-contents-created', (_e, wc) => {
     if (input.type !== 'keyDown') return;
     const k = input.key.toLowerCase();
     if (input.control && k === '\\') { ev.preventDefault(); win?.webContents.send('preview:key', 'toggle'); }
+    else if (k === 'f11') { ev.preventDefault(); win?.webContents.send('preview:key', 'full'); }
+    // Esc still reaches the page (closing its own dialogs); Deck just also leaves fullscreen if it's on.
+    else if (k === 'escape') { win?.webContents.send('preview:key', 'exit-full'); }
     else if ((input.control && k === 'r') || k === 'f5') { ev.preventDefault(); wc.reload(); }
     else if (k === 'f12') { ev.preventDefault(); wc.openDevTools({ mode: 'detach' }); }
     else if (input.control && k === 'tab') { ev.preventDefault(); win?.webContents.send('preview:key', input.shift ? 'prev' : 'next'); }

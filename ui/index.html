@@ -48,6 +48,7 @@
             <tr><td>Ctrl+S</td><td>Save the open file</td></tr>
             <tr><td>Ctrl+= / Ctrl+-</td><td>Font size</td></tr>
             <tr><td>Ctrl+\</td><td>Show/hide the preview</td></tr>
+            <tr><td>F11</td><td>Preview fullscreen (Esc to leave)</td></tr>
           </table>
         </div>
       </div>
@@ -59,9 +60,13 @@
           <button id="pv-reload" title="Reload (Ctrl+R)">&#8635;</button>
           <input id="pv-url" spellcheck="false" placeholder="localhost:3000" list="pv-seen">
           <datalist id="pv-seen"></datalist>
-          <button id="pv-device" title="Phone width (390px)"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="4.5" y="1.5" width="7" height="13" rx="1.5"/><path d="M7 12.5h2"/></svg></button>
+          <div id="pv-mode" role="group" aria-label="Viewport">
+            <button data-mode="pc" title="PC: a 1280px desktop page, scaled to fit"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1"/><path d="M6 14h4M8 11v3"/></svg><span>PC</span></button>
+            <button data-mode="phone" title="Phone: 390px wide"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="4.5" y="1.5" width="7" height="13" rx="1.5"/><path d="M7 12.5h2"/></svg><span>Phone</span></button>
+          </div>
           <button id="pv-devtools" title="DevTools (F12)">{ }</button>
           <button id="pv-external" title="Open in your browser">&#8599;</button>
+          <button id="pv-full" title="Fullscreen (F11)"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg></button>
           <button id="pv-close" title="Hide the preview (Ctrl+\)">&times;</button>
         </div>
         <div id="pv-note" hidden></div>

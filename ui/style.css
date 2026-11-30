@@ -182,6 +182,17 @@ body.resizing #pv-stage::after { content: ''; position: absolute; inset: 0; }   
 .pv-box { position: absolute; inset: 0; display: flex; }
 .pv-box[hidden] { display: none; }
 .pv-box webview { flex: 1; border: 0; background: #fff; }
+#pv-mode { display: flex; flex: none; margin: 0 2px; padding: 2px; gap: 2px; border-radius: 7px; background: #262626; border: 1px solid #3c3c3c; }
+.pv-bar #pv-mode button { width: auto; height: 22px; padding: 0 7px; gap: 5px; display: flex; align-items: center; font: 12px "Segoe UI", system-ui, sans-serif; color: var(--fg-dim); border-radius: 5px; }
+.pv-bar #pv-mode button.on { color: #fff; background: var(--accent); }
+#pv-full.on { color: #fff; background: var(--selected); }
+/* PC: the page renders at a real desktop width; renderer.js scales it down when the pane is narrower. */
+#pv-stage.pc .pv-box { overflow: hidden; }
+#pv-stage.pc .pv-box webview { transform-origin: 0 0; }
+/* Fullscreen: the preview takes the whole window; projects, tabs and terminals step aside. */
+body.pv-full #main > aside, body.pv-full #tabbar, body.pv-full #terminals, body.pv-full #splitter { display: none !important; }
+body.pv-full #preview { flex: 1; width: auto !important; }
+body.pv-full #editor { flex: 1; }
 #pv-stage.phone { background: #111; }
 #pv-stage.phone .pv-box { padding: 16px 0; justify-content: center; }
 #pv-stage.phone .pv-box webview { flex: none; width: 390px; max-width: calc(100% - 24px); border-radius: 14px; overflow: hidden; box-shadow: 0 0 0 1px #333, 0 10px 40px rgba(0,0,0,.6); }
