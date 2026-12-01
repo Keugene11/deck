@@ -237,11 +237,14 @@ function activate(id) {
     t.tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   $('#title-path').textContent = t ? t.project.path : '';
-  window.deck.setActive(t?.project.path || '');
-  for (const x of tabs) if (t && x.project.path === t.project.path) x.tabEl.classList.remove('pv-ready');
+  window.deck.setActive(t?.project.path || '', t?.id || '');
+  // A session that loaded a page while you were elsewhere: its own preview tab comes to the front now.
+  const bring = t?.tabEl.classList.contains('pv-ready') && t.pvView;
+  t?.tabEl.classList.remove('pv-ready');
   renderProjects();
   renderFileTree();
   showPreviewFor(t?.project || null);
+  if (bring && groupFor(t.project).tabs.includes(bring)) selectPvTab(t.project, bring);
 }
 
 function closeTab(id) {
@@ -839,6 +842,7 @@ function ensureView(project, v) {
     v.ready = true;
     v.wcId = wv.getWebContentsId();
     if (g.active === v) window.deck.previewAttached(project.path, v.wcId);
+    if (v.owner) window.deck.previewOwned(v.owner, v.wcId);
     if (pvOnScreen(project)) renderPreview();
   });
   wv.addEventListener('did-fail-load', e => {
@@ -906,15 +910,30 @@ function cyclePvTab(dir) {
 
 // Navigates a project's preview: by default the tab in front. newTab opens a fresh tab for the URL; match
 // reuses a tab already showing that page (same origin + path), bringing it to the front and loading the URL again.
-function previewGo(project, raw, { show = true, newTab = false, match = false } = {}) {
+// quiet: the terminal tab of a session that isn't on screen. Its page goes into a preview tab it owns (reused
+// on its next call) and the tab in front is never navigated or switched; you see it when you go to that session.
+function previewGo(project, raw, { show = true, newTab = false, match = false, quiet = null } = {}) {
   const url = normUrl(raw);
   if (!url) return;
   const g = groupFor(project);
-  const v = newTab && g.active.url ? addPvTab(project) :   // an empty tab in front takes it instead
-    newTab ? g.active : (match && g.tabs.find(x => x.url && sameDoc(x.url, url))) || g.active;
+  let v;
+  if (quiet) {
+    const own = !newTab && quiet.pvView && g.tabs.includes(quiet.pvView) ? quiet.pvView : null;
+    v = own || (match && g.tabs.find(x => x !== g.active && !x.owner && x.url && sameDoc(x.url, url))) || addPvTab(project);
+    v.owner = quiet.id; quiet.pvView = v;
+  } else {
+    v = newTab && g.active.url ? addPvTab(project) :   // an empty tab in front takes it instead
+      newTab ? g.active : (match && g.tabs.find(x => x.url && sameDoc(x.url, url))) || g.active;
+  }
   v.url = url; v.stale = false; v.retries = 0; v.failed = null;
   if (!v.wv) ensureView(project, v);
   else if (v.ready) v.wv.loadURL(url).catch(() => {}); else v.wv.src = url;
+  if (quiet) {
+    if (v.ready) window.deck.previewOwned(quiet.id, v.wcId);
+    savePvTabs(project);
+    if (pvOnScreen(project)) renderPvTabs(project);
+    return;
+  }
   if (g.active !== v) selectPvTab(project, v); else savePvTabs(project);
   if (show && !pv.open) setPreviewOpen(true);
   if (pvOnScreen(project)) renderPreview();
@@ -1005,9 +1024,9 @@ async function startServer(p) {
   if (dev.file) return previewGo(p, dev.file);
   const running = tabs.find(t => t.kind === 'server' && t.project.path === p.path && !t.exited);
   if (running) return;
-  const keep = activeId;
+  // Opened in the background (newTab with focus=false), so the tab you're on stays put. No "switch back"
+  // after the await: by then you may have clicked another tab, and it would yank you away from it.
   await newTab(p, 'server', false, dev);
-  if (keep) activate(keep);
   setPreviewOpen(true);
 }
 function serverStopped(t) { if (pv.project?.path === t.project.path) renderPreview(); }
@@ -1048,11 +1067,15 @@ window.deck.onPreviewOpen((id, url, opts = {}) => {
   const p = t?.project || pv.project;
   if (!p) return;
   const how = { newTab: !!opts.newtab, match: !opts.newtab };
-  // Never switch tabs for this: background Claude sessions call it all the time. A project that isn't
-  // on screen loads its page quietly and its tab gets a marker; you see it when you go there.
+  // Never switch tabs for this: background Claude sessions call it all the time, often in the same project
+  // as the tab you're looking at. A session that isn't on screen loads its page into its own preview tab and
+  // its terminal tab gets a marker; going to that tab brings its page to the front.
+  if (t && activeTab() && t.id !== activeId) {
+    if (url) { previewGo(p, url, { ...how, show: false, quiet: t }); t.tabEl.classList.add('pv-ready'); }
+    return;
+  }
   if (activeTab() && activeTab().project.path !== p.path) {
     if (url) previewGo(p, url, { ...how, show: false });
-    if (t) t.tabEl.classList.add('pv-ready');
     return;
   }
   if (url) previewGo(p, url, how); else { setPreviewOpen(true); showPreviewFor(p); }

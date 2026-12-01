@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('deck', {
   openExternal: url => ipcRenderer.send('preview:external', url),
   onPreviewOpen: fn => ipcRenderer.on('preview:open', (_e, id, url, opts) => fn(id, url, opts)),
   onPreviewPopup: fn => ipcRenderer.on('preview:popup', (_e, wcId, url) => fn(wcId, url)),
-  setActive: project => ipcRenderer.send('deck:active', project),
+  setActive: (project, id) => ipcRenderer.send('deck:active', project, id),
+  previewOwned: (id, wcId) => ipcRenderer.send('preview:owned', id, wcId),
   onPreviewKey: fn => ipcRenderer.on('preview:key', (_e, key) => fn(key)),
 });

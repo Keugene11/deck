@@ -236,7 +236,10 @@ const hookServer = http.createServer(async (req, res) => {
     }
     const project = tabProject.get(id);
     if (event === 'shot' || event === 'console') {
-      const wc = project && previewWc.get(project.toLowerCase());
+      // A session that isn't on screen checks the page it loaded itself, not whatever tab you have in front.
+      const own = String(id) !== activeTabId ? ownedWc.get(String(id)) : null;
+      const mine = own && !own.isDestroyed() ? own : null;
+      const wc = mine || (project && previewWc.get(project.toLowerCase()));
       if (!wc || wc.isDestroyed()) return text(404, 'No page is open in the front preview tab for this project. Open one with /preview?url=…');
       if (event === 'console') {
         const onlyBad = u.searchParams.get('errors') === '1';
@@ -245,7 +248,7 @@ const hookServer = http.createServer(async (req, res) => {
       }
       // A tab whose project isn't on screen must never pull Deck over to it (that's what made tabs
       // "randomly switch" while background Claude sessions checked their work): shoot it offscreen.
-      if (String(project).toLowerCase() !== activeProject) {
+      if (mine || String(project).toLowerCase() !== activeProject) {
         const img = await offscreenShot(wc.getURL());
         if (!img || img.isEmpty()) return text(500, 'Could not render the preview in the background.');
         return text(200, `${saveShot(img)}\n${wc.getURL()}\n(rendered in the background: this project isn't on screen right now)`);
@@ -264,7 +267,10 @@ const hookServer = http.createServer(async (req, res) => {
 
 const tabProject = new Map();   // tab id -> project folder (for /shot and /console)
 let activeProject = '';         // project folder (lowercase) of the tab on screen
-ipcMain.on('deck:active', (_e, project) => { activeProject = String(project || '').toLowerCase(); });
+let activeTabId = '';           // terminal tab on screen
+ipcMain.on('deck:active', (_e, project, id) => { activeProject = String(project || '').toLowerCase(); activeTabId = String(id || ''); });
+const ownedWc = new Map();      // terminal tab id -> webContents of the preview tab it loaded while not on screen
+ipcMain.on('preview:owned', (_e, id, wcId) => { const wc = wcId ? webContents.fromId(wcId) : null; if (wc) ownedWc.set(String(id), wc); });
 
 function saveShot(img) {
   const dir = path.join(os.tmpdir(), 'deck-shots');
