@@ -223,6 +223,10 @@ function restart(t) {
 function safeFit(t) { try { t.fit.fit(); } catch {} }
 
 function activate(id) {
+  // Each terminal tab remembers which preview tab it had in front, so coming back to it shows its page again
+  // (not whatever another session of the same project brought forward meanwhile).
+  const prev = activeTab();
+  if (prev && prev.id !== id && pv.groups.has(prev.project.path)) prev.pvFront = pv.groups.get(prev.project.path).active;
   activeId = id;
   for (const t of tabs) {
     const on = t.id === id;
@@ -244,7 +248,8 @@ function activate(id) {
   renderProjects();
   renderFileTree();
   showPreviewFor(t?.project || null);
-  if (bring && groupFor(t.project).tabs.includes(bring)) selectPvTab(t.project, bring);
+  const back = bring || t?.pvFront;
+  if (back && groupFor(t.project).tabs.includes(back) && groupFor(t.project).active !== back) selectPvTab(t.project, back);
 }
 
 function closeTab(id) {
@@ -918,7 +923,9 @@ function previewGo(project, raw, { show = true, newTab = false, match = false, q
   const g = groupFor(project);
   let v;
   if (quiet) {
-    const own = !newTab && quiet.pvView && g.tabs.includes(quiet.pvView) ? quiet.pvView : null;
+    // Its own tab, unless that's the one in front right now (you brought it forward and are looking at it
+    // from another session): then it gets a fresh tab, so the page you're on never changes under you.
+    const own = !newTab && quiet.pvView && quiet.pvView !== g.active && g.tabs.includes(quiet.pvView) ? quiet.pvView : null;
     v = own || (match && g.tabs.find(x => x !== g.active && !x.owner && x.url && sameDoc(x.url, url))) || addPvTab(project);
     v.owner = quiet.id; quiet.pvView = v;
   } else {
