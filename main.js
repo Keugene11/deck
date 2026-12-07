@@ -434,6 +434,7 @@ ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind, cmd, project
 });
 
 ipcMain.on('pty:write', (_e, id, data) => terms.get(id)?.write(data));
+ipcMain.on('os:build', e => { e.returnValue = Number(os.release().split('.')[2]) || 0; });
 ipcMain.on('pty:resize', (_e, id, cols, rows) => { try { terms.get(id)?.resize(cols, rows); } catch {} });
 ipcMain.on('pty:kill', (_e, id) => { try { terms.get(id)?.kill(); } catch {} terms.delete(id); });
 

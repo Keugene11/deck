@@ -124,6 +124,9 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
     fontSize, lineHeight: 1.15, theme: THEME, cursorBlink: true,
     scrollback: 10000, allowProposedApi: true,
     scrollSensitivity: 4, fastScrollSensitivity: 12, smoothScrollDuration: 0,
+    // Tell xterm the PTY is ConPTY: ConPTY redraws the screen itself on resize, and xterm reflowing the
+    // same lines on top of that is what garbled text when the window or the preview divider moved.
+    windowsPty: { backend: 'conpty', buildNumber: window.deck.osBuild },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
@@ -155,7 +158,14 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
 
   const tab = { id, project, kind, term, fit, el, tabEl, exited: false, state: 'idle', server, tail: '' };
   tabs.push(tab);
-  new ResizeObserver(() => { if (el.classList.contains('active')) safeFit(tab); }).observe(el);
+  // Fit once the size settles, not on every pixel of a drag: each fit resizes the PTY and Claude Code
+  // redraws its whole screen, so dozens of resizes a second interleave half-drawn frames into garbage.
+  // While the divider is being dragged, the drop handler does the one fit.
+  let fitTimer;
+  new ResizeObserver(() => {
+    clearTimeout(fitTimer);
+    fitTimer = setTimeout(() => { if (el.classList.contains('active') && !document.body.classList.contains('resizing')) safeFit(tab); }, 120);
+  }).observe(el);
 
   lastUsed[project.path] = Date.now();
   store.set('lastUsed', lastUsed);

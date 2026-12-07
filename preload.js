@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('deck', {
   reveal: dir => ipcRenderer.invoke('projects:reveal', dir),
   spawn: opts => ipcRenderer.invoke('pty:spawn', opts),
   write: (id, data) => ipcRenderer.send('pty:write', id, data),
+  osBuild: ipcRenderer.sendSync('os:build'),
   resize: (id, cols, rows) => ipcRenderer.send('pty:resize', id, cols, rows),
   kill: id => ipcRenderer.send('pty:kill', id),
   onData: fn => ipcRenderer.on('pty:data', (_e, id, data) => fn(id, data)),
