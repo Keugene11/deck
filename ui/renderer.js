@@ -792,8 +792,12 @@ function groupFor(p) {
   if (!list.length) list.push(newView(''));
   g = { tabs: list, active: list[Math.min(Math.max(saved?.active || 0, 0), list.length - 1)] };
   pv.groups.set(p.path, g);
+  // Restored local pages whose server has since stopped are just dead tabs: drop them.
+  for (const v of list) if (isLocalUrl(v.url)) window.deck.previewAlive(v.url).then(up => { if (!up && !serverRunning(p) && g.tabs.includes(v)) closePvTab(p, v); });
   return g;
 }
+const isLocalUrl = u => /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(:\d+)?(\/|$|\?)/i.test(u || '');
+const serverRunning = p => tabs.some(t => t.kind === 'server' && t.project.path === p.path && !t.exited);
 const pvFor = p => groupFor(p).active;
 const pvOnScreen = p => pv.project?.path === p.path;
 function savePvTabs(p) {
@@ -886,6 +890,9 @@ function ensureView(project, v) {
   wv.addEventListener('did-fail-load', e => {
     if (!e.isMainFrame || e.errorCode === -3) return;   // -3: aborted by a newer navigation
     v.failed = { url: e.validatedURL, why: e.errorDescription, code: e.errorCode };
+    // Nothing listening at a local address and no dev server of this project starting: the page is gone, so is
+    // the tab (an empty pane beats a "Nothing is running" tab nobody asked for).
+    if (e.errorCode === -102 && isLocalUrl(e.validatedURL) && !serverRunning(project)) { closePvTab(project, v); return; }
     if (pvOnScreen(project)) renderPreview();
     // A dev server that is still starting: keep trying for a bit.
     if (e.errorCode === -102 && (v.retries = (v.retries || 0) + 1) < 40) setTimeout(() => { if (v.failed) wv.loadURL(v.failed.url).catch(() => {}); }, 1500);

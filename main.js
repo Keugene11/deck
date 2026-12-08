@@ -231,6 +231,8 @@ const hookServer = http.createServer(async (req, res) => {
     if (event === 'preview') {
       const url = u.searchParams.get('url') || '';
       const newtab = /^(1|true|yes)$/i.test(u.searchParams.get('newtab') || '');
+      // A local page with nothing behind it would only add a dead "Nothing is running" tab to the pane.
+      if (isLocal(url) && !(await localUp(url))) return text(409, `Nothing is running at ${url}, so it was not opened. Start the server first (or check the port), then call /preview again.`);
       win.webContents.send('preview:open', id, url, { newtab });
       return text(200, !url ? 'Preview shown.' : newtab ? `Opened in a new preview tab: ${url}` : `Opened in the preview: ${url}`);
     }
@@ -269,6 +271,26 @@ const hookServer = http.createServer(async (req, res) => {
 });
 
 // ---------- preview pane ----------
+
+const LOCAL_RE = /^(https?:\/\/)?(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(:\d+)?(\/|$|\?)/i;
+const isLocal = url => LOCAL_RE.test(String(url || '').trim());
+// Does anything answer at this local URL? Any HTTP response counts (even a 404 or 500); only a refused
+// or hung connection means the server is gone.
+function localUp(raw, ms = 1500) {
+  let url = String(raw || '').trim();
+  if (!/^https?:/i.test(url)) url = 'http://' + url;
+  url = url.replace('://0.0.0.0', '://127.0.0.1');
+  return new Promise(resolve => {
+    let done = false;
+    const end = v => { if (!done) { done = true; resolve(v); } };
+    try {
+      const req = (url.startsWith('https:') ? require('https') : http).get(url, { timeout: ms, rejectUnauthorized: false }, r => { r.destroy(); end(true); });
+      req.on('timeout', () => { req.destroy(); end(false); });
+      req.on('error', () => end(false));
+    } catch { end(false); }
+  });
+}
+ipcMain.handle('preview:alive', (_e, url) => localUp(url));
 
 const tabProject = new Map();   // tab id -> project folder (for /shot and /console)
 let activeProject = '';         // project folder (lowercase) of the tab on screen
