@@ -287,6 +287,11 @@ function closeTab(id) {
   const [t] = tabs.splice(i, 1);
   if (t.kind === 'file') clearInterval(t.timer); else { window.deck.kill(id); t.term.dispose(); }
   t.el.remove(); t.tabEl.remove();
+  // Its session is gone: drop the preview tabs it opened in the background (never the one you're looking at).
+  for (const [path, g] of pv.groups) {
+    const p = t.project?.path === path ? t.project : projects.find(x => x.path === path) || (pv.project?.path === path ? pv.project : null);
+    if (p) for (const v of g.tabs.filter(v => (v.opener === id || v.owner === id) && v !== g.active)) closePvTab(p, v);
+  }
   if (t.kind === 'server') serverStopped(t);
   if (activeId === id) activate(tabs[Math.min(i, tabs.length - 1)]?.id ?? null);
   else renderProjects();
@@ -967,11 +972,12 @@ function previewGo(project, raw, { show = true, newTab = false, match = false, q
     if (v.ready) window.deck.previewOwned(quiet.id, v.wcId);
     savePvTabs(project);
     if (pvOnScreen(project)) renderPvTabs(project);
-    return;
+    return v;
   }
   if (g.active !== v) selectPvTab(project, v); else savePvTabs(project);
   if (show && !pv.open) setPreviewOpen(true);
   if (pvOnScreen(project)) renderPreview();
+  return v;
 }
 
 // The strip of this project's preview tabs, above the URL bar.
@@ -1105,16 +1111,37 @@ window.deck.onPreviewOpen((id, url, opts = {}) => {
   // Never switch tabs for this: background Claude sessions call it all the time, often in the same project
   // as the tab you're looking at. A session that isn't on screen loads its page into its own preview tab and
   // its terminal tab gets a marker; going to that tab brings its page to the front.
+  const mark = v => { if (v && t) v.opener = t.id; };   // which session opened it, for /tabs and /close?mine=1
   if (t && activeTab() && t.id !== activeId) {
-    if (url) { previewGo(p, url, { ...how, show: false, quiet: t }); t.tabEl.classList.add('pv-ready'); }
+    if (url) { mark(previewGo(p, url, { ...how, show: false, quiet: t })); t.tabEl.classList.add('pv-ready'); }
     return;
   }
   if (activeTab() && activeTab().project.path !== p.path) {
-    if (url) previewGo(p, url, { ...how, show: false });
+    if (url) mark(previewGo(p, url, { ...how, show: false }));
     return;
   }
-  if (url) previewGo(p, url, how); else { setPreviewOpen(true); showPreviewFor(p); }
+  if (url) mark(previewGo(p, url, how)); else { setPreviewOpen(true); showPreviewFor(p); }
 });
+
+// Claude's /tabs and /close (main.js calls this): list or close the preview tabs of the calling session's project.
+// close takes n (1-based, as /tabs numbers them), url (same page), mine=1 (every tab this session opened) or all=1.
+window.pvApi = (id, cmd, q = {}) => {
+  const t = tabs.find(x => x.id === id);
+  const p = t?.project || pv.project;
+  if (!p) return { error: 'No project is open for this session.' };
+  const g = groupFor(p);
+  const list = () => g.tabs.map((v, i) => `${i + 1}${v === g.active ? ' [front]' : ''}${v.opener === id || v.owner === id ? ' [yours]' : ''}  ${v.url || '(empty)'}`).join('\n');
+  if (cmd === 'tabs') return { text: list() };
+  let pick;
+  if (/^(1|true|yes)$/i.test(q.all || '')) pick = [...g.tabs];
+  else if (/^(1|true|yes)$/i.test(q.mine || '')) pick = g.tabs.filter(v => v.opener === id || v.owner === id);
+  else if (q.n) pick = String(q.n).split(',').map(n => g.tabs[Number(n) - 1]).filter(Boolean);
+  else if (q.url) { const u = normUrl(q.url); pick = g.tabs.filter(v => v.url && (v.url === u || sameDoc(v.url, u))); }
+  else return { error: 'Say which: /close?n=2 (numbers from /tabs, comma-separated), ?url=…, ?mine=1 or ?all=1' };
+  for (const v of pick) closePvTab(p, v);
+  if (t && pick.includes(t.pvView)) t.pvView = null;
+  return { text: `Closed ${pick.length} tab${pick.length === 1 ? '' : 's'}. Left:\n${list()}` };
+};
 // A link in the preview that opens a new window (target=_blank, window.open) to a local page: a new preview tab
 // next to the one it came from. Other sites still go to the real browser (main.js decides which).
 window.deck.onPreviewPopup((wcId, url) => {

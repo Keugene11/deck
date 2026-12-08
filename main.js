@@ -234,6 +234,11 @@ const hookServer = http.createServer(async (req, res) => {
       win.webContents.send('preview:open', id, url, { newtab });
       return text(200, !url ? 'Preview shown.' : newtab ? `Opened in a new preview tab: ${url}` : `Opened in the preview: ${url}`);
     }
+    if (event === 'tabs' || event === 'close') {
+      const q = Object.fromEntries(u.searchParams);
+      const r = await win.webContents.executeJavaScript(`window.pvApi(${JSON.stringify(id)}, ${JSON.stringify(event)}, ${JSON.stringify(q)})`);
+      return r?.error ? text(400, r.error) : text(200, r?.text ?? '');
+    }
     const project = tabProject.get(id);
     if (event === 'shot' || event === 'console') {
       // A session that isn't on screen checks the page it loaded itself, not whatever tab you have in front.
