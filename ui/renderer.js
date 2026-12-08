@@ -138,7 +138,20 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
     if (t?.exited) { if (d === '\r') restart(t); return; }
     window.deck.write(id, d);
   });
-  term.onResize(({ cols, rows }) => window.deck.resize(id, cols, rows));
+  // The xterm view resizes at once (fit), but the PTY hears about it only after the size has been stable
+  // for a moment, and only if it differs from what it was last told: Claude Code redraws on every resize,
+  // and a burst of them (fullscreen toggle, divider drag) interleaves half-drawn frames. The final size always goes out.
+  let ptySize = `${term.cols}x${term.rows}`, ptyTimer;
+  term.onResize(() => {
+    clearTimeout(ptyTimer);
+    ptyTimer = setTimeout(() => {
+      const cols = term.cols, rows = term.rows, key = `${cols}x${rows}`;
+      if (key === ptySize) return;
+      ptySize = key;
+      window.deck.resize(id, cols, rows);
+      term.refresh(0, rows - 1);
+    }, 90);
+  });
   term.onTitleChange(title => { tab.tabEl.title = title; });
   el.addEventListener('contextmenu', async e => {
     e.preventDefault();
@@ -158,13 +171,16 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
 
   const tab = { id, project, kind, term, fit, el, tabEl, exited: false, state: 'idle', server, tail: '' };
   tabs.push(tab);
-  // Fit once the size settles, not on every pixel of a drag: each fit resizes the PTY and Claude Code
-  // redraws its whole screen, so dozens of resizes a second interleave half-drawn frames into garbage.
-  // While the divider is being dragged, the drop handler does the one fit.
-  let fitTimer;
+  // Fit the view on every size change (coalesced to one per frame) so the text never sits at a stale width;
+  // the PTY resize is debounced separately above. A settle fit 150ms later catches fullscreen/maximize
+  // animations whose last observer callback fired mid-transition. Hidden tabs are skipped (display:none
+  // measures 0); activate() fits them when shown.
+  let fitRaf, settleTimer;
+  const fitNow = () => { if (el.classList.contains('active') && el.clientWidth > 0 && el.clientHeight > 0) safeFit(tab); };
   new ResizeObserver(() => {
-    clearTimeout(fitTimer);
-    fitTimer = setTimeout(() => { if (el.classList.contains('active') && !document.body.classList.contains('resizing')) safeFit(tab); }, 120);
+    if (!fitRaf) fitRaf = requestAnimationFrame(() => { fitRaf = 0; fitNow(); });
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(fitNow, 150);
   }).observe(el);
 
   lastUsed[project.path] = Date.now();
@@ -230,7 +246,9 @@ function restart(t) {
   window.deck.spawn({ id: t.id, cwd: t.server?.cwd || t.project.path, project: t.project.path, cmd: t.server?.cmd, cols: t.term.cols, rows: t.term.rows, kind: t.kind });
 }
 
-function safeFit(t) { try { t.fit.fit(); } catch {} }
+function safeFit(t) {
+  try { t.fit.fit(); t.term.refresh(0, t.term.rows - 1); } catch {}
+}
 
 function activate(id) {
   // Each terminal tab remembers which preview tab it had in front, so coming back to it shows its page again
