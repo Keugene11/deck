@@ -192,46 +192,97 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
   return tab;
 }
 
-// Drag a tab sideways to reorder it. `tabs` follows the new order, so Ctrl+Tab,
-// Ctrl+1…9 and the saved session match what you see.
+// Drag a tab sideways to reorder it, Chrome-style: the tab sticks to the cursor, the
+// tabs it passes slide aside, and on release it glides into its slot. The DOM is only
+// reordered at the end, so `tabs` follows the new order and Ctrl+Tab, Ctrl+1…9 and the
+// saved session match what you see.
+const SLIDE = 'transform 150ms cubic-bezier(0.2, 0, 0, 1)';
+let tabSettling = false;
 function draggable(tabEl) {
   tabEl.addEventListener('pointerdown', down => {
-    if (down.button !== 0 || down.target.closest('.close')) return;
+    if (down.button !== 0 || down.target.closest('.close') || tabSettling) return;
     const bar = $('#tabs');
-    let dragging = false;
-    const move = e => {
-      if (!dragging) {
-        if (Math.abs(e.clientX - down.clientX) < 5) return;
-        dragging = true;
-        tabEl.classList.add('dragging');
-        document.body.style.cursor = 'grabbing';
-      }
+    let dragging = false, others, from, to, w, startScroll, lastX = down.clientX, raf = 0;
+    const left = el => el.offsetLeft, right = el => el.offsetLeft + el.offsetWidth;
+    const begin = () => {
+      dragging = true;
+      const all = [...bar.children];
+      from = to = all.indexOf(tabEl);
+      others = all.filter(el => el !== tabEl);
+      w = tabEl.offsetWidth;
+      startScroll = bar.scrollLeft;
+      for (const o of others) o.style.transition = SLIDE;
+      tabEl.classList.add('dragging');
+      document.body.style.cursor = 'grabbing';
+    };
+    const layout = () => {
+      raf = 0;
+      const first = bar.firstElementChild, last = bar.lastElementChild;
+      let dx = lastX - down.clientX + bar.scrollLeft - startScroll;
+      dx = Math.max(left(first) - left(tabEl), Math.min(right(last) - right(tabEl), dx));
+      tabEl.style.transform = `translateX(${dx}px)`;
+      // Slot = how many other tabs' centres the dragged tab's centre has passed.
+      const centre = left(tabEl) + dx + w / 2;
+      to = others.filter(o => left(o) + o.offsetWidth / 2 < centre).length;
+      others.forEach((o, i) => {
+        const idx = i < from ? i : i + 1; // index in the original order
+        const shift = idx < from && idx >= to ? w : idx > from && idx <= to ? -w : 0;
+        o.style.transform = shift ? `translateX(${shift}px)` : '';
+      });
+      // Near an edge, keep scrolling while the pointer is held there.
       const r = bar.getBoundingClientRect();
-      if (e.clientX < r.left + 30) bar.scrollLeft -= 12;
-      else if (e.clientX > r.right - 30) bar.scrollLeft += 12;
-      for (const other of bar.children) {
-        if (other === tabEl) continue;
-        const b = other.getBoundingClientRect();
-        if (e.clientX < b.left || e.clientX > b.right) continue;
-        const after = e.clientX > b.left + b.width / 2;
-        bar.insertBefore(tabEl, after ? other.nextSibling : other);
-        break;
+      const step = lastX < r.left + 30 ? -12 : lastX > r.right - 30 ? 12 : 0;
+      if (step && dragging) {
+        const before = bar.scrollLeft;
+        bar.scrollLeft += step;
+        if (bar.scrollLeft !== before) raf = requestAnimationFrame(layout);
       }
     };
-    // Listen on window, not the tab: moving the tab in the DOM drops pointer capture,
-    // and a fast drag leaves the tab behind the cursor.
+    const move = e => {
+      lastX = e.clientX;
+      if (!dragging) {
+        if (Math.abs(e.clientX - down.clientX) < 5) return;
+        begin();
+      }
+      if (!raf) raf = requestAnimationFrame(layout);
+    };
+    // Listen on window, not the tab, so a fast drag never leaves the tab behind the cursor.
     const up = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
       if (!dragging) return;
-      tabEl.classList.remove('dragging');
+      dragging = false;
+      cancelAnimationFrame(raf); raf = 0;
       document.body.style.cursor = '';
       // The click that ends a drag shouldn't count as a click on the tab.
       tabEl.addEventListener('click', e => e.stopImmediatePropagation(), { capture: true, once: true });
-      const order = [...bar.children];
-      tabs.sort((a, b) => order.indexOf(a.tabEl) - order.indexOf(b.tabEl));
-      saveSession();
+      // Glide into the slot: the left edge of the tab it lands before, or the right edge of the one it lands after.
+      const target = to === from ? 0 : to < from ? left(others[to]) - left(tabEl) : right(others[to - 1]) - right(tabEl);
+      tabSettling = true;
+      tabEl.style.transition = SLIDE;
+      tabEl.style.transform = `translateX(${target}px)`;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        tabSettling = false;
+        // Reorder and drop every transform in one frame; positions already match, so nothing jumps.
+        for (const el of [tabEl, ...others]) { el.style.transition = 'none'; el.style.transform = ''; }
+        tabEl.classList.remove('dragging');
+        if (to !== from) bar.insertBefore(tabEl, others[to]?.parentNode === bar ? others[to] : null);
+        bar.offsetWidth; // flush before transitions come back
+        for (const el of [tabEl, ...others]) el.style.transition = '';
+        const order = [...bar.children];
+        tabs.sort((a, b) => order.indexOf(a.tabEl) - order.indexOf(b.tabEl));
+        saveSession();
+      };
+      tabEl.addEventListener('transitionend', function end(e) {
+        if (e.target !== tabEl || e.propertyName !== 'transform') return;
+        tabEl.removeEventListener('transitionend', end);
+        finish();
+      });
+      setTimeout(finish, 200);
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
