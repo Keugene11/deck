@@ -1008,7 +1008,17 @@ function cyclePvTab(dir) {
 // reuses a tab already showing that page (same origin + path), bringing it to the front and loading the URL again.
 // quiet: the terminal tab of a session that isn't on screen. Its page goes into a preview tab it owns (reused
 // on its next call) and the tab in front is never navigated or switched; you see it when you go to that session.
-function previewGo(project, raw, { show = true, newTab = false, match = false, quiet = null } = {}) {
+// A Claude session gets at most this many preview tabs. Past that, its least recently used tab (never the one
+// you're looking at) takes the new page instead of piling up another tab.
+const PV_PER_SESSION = 2;
+function sessionPvTab(project, by) {
+  const g = groupFor(project);
+  const mine = g.tabs.filter(x => x !== g.active && (x.opener === by.id || x.owner === by.id));
+  if (mine.length + (g.active.opener === by.id || g.active.owner === by.id ? 1 : 0) < PV_PER_SESSION) return addPvTab(project);
+  return mine.sort((a, b) => (a.usedAt || 0) - (b.usedAt || 0))[0] || addPvTab(project);
+}
+
+function previewGo(project, raw, { show = true, newTab = false, match = false, quiet = null, by = null } = {}) {
   const url = normUrl(raw);
   if (!url) return;
   const g = groupFor(project);
@@ -1017,13 +1027,13 @@ function previewGo(project, raw, { show = true, newTab = false, match = false, q
     // Its own tab, unless that's the one in front right now (you brought it forward and are looking at it
     // from another session): then it gets a fresh tab, so the page you're on never changes under you.
     const own = !newTab && quiet.pvView && quiet.pvView !== g.active && g.tabs.includes(quiet.pvView) ? quiet.pvView : null;
-    v = own || (match && g.tabs.find(x => x !== g.active && !x.owner && x.url && sameDoc(x.url, url))) || addPvTab(project);
+    v = own || (match && g.tabs.find(x => x !== g.active && !x.owner && x.url && sameDoc(x.url, url))) || sessionPvTab(project, quiet);
     v.owner = quiet.id; quiet.pvView = v;
   } else {
-    v = newTab && g.active.url ? addPvTab(project) :   // an empty tab in front takes it instead
+    v = newTab && g.active.url ? (by ? sessionPvTab(project, by) : addPvTab(project)) :   // an empty tab in front takes it instead
       newTab ? g.active : (match && g.tabs.find(x => x.url && sameDoc(x.url, url))) || g.active;
   }
-  v.url = url; v.stale = false; v.retries = 0; v.failed = null;
+  v.url = url; v.stale = false; v.retries = 0; v.failed = null; v.usedAt = Date.now();
   if (!v.wv) ensureView(project, v);
   else if (v.ready) v.wv.loadURL(url).catch(() => {}); else v.wv.src = url;
   if (quiet) {
@@ -1175,10 +1185,10 @@ window.deck.onPreviewOpen((id, url, opts = {}) => {
     return;
   }
   if (activeTab() && activeTab().project.path !== p.path) {
-    if (url) mark(previewGo(p, url, { ...how, show: false }));
+    if (url) mark(previewGo(p, url, { ...how, show: false, by: t }));
     return;
   }
-  if (url) mark(previewGo(p, url, how)); else { setPreviewOpen(true); showPreviewFor(p); }
+  if (url) mark(previewGo(p, url, { ...how, by: t })); else { setPreviewOpen(true); showPreviewFor(p); }
 });
 
 // Claude's /tabs and /close (main.js calls this): list or close the preview tabs of the calling session's project.
