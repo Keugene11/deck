@@ -108,6 +108,17 @@ $('#new-project').onclick = openFolder;
 
 const activeTab = () => tabs.find(t => t.id === activeId);
 
+// A new tab goes directly to the right of the one you're on (Chrome-style), in the bar and in `tabs`,
+// so Ctrl+Tab and the saved session follow what you see. Restoring the session at startup appends instead.
+let restoring = false;
+function placeTab(t) {
+  const cur = restoring ? null : activeTab();
+  const i = cur ? tabs.indexOf(cur) : -1;
+  if (i < 0) { $('#tabs').appendChild(t.tabEl); tabs.push(t); return; }
+  cur.tabEl.after(t.tabEl);
+  tabs.splice(i + 1, 0, t);
+}
+
 function labelFor(project, kind) {
   const same = tabs.filter(t => t.project.path === project.path && t.kind === kind).length;
   return project.name + (same ? ` ${same + 1}` : '');
@@ -166,11 +177,10 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
   tabEl.onclick = () => activate(id);
   tabEl.onauxclick = e => { if (e.button === 1) closeTab(id); };
   tabEl.querySelector('.close').onclick = e => { e.stopPropagation(); closeTab(id); };
-  $('#tabs').appendChild(tabEl);
   draggable(tabEl);
 
   const tab = { id, project, kind, term, fit, el, tabEl, exited: false, state: 'idle', server, tail: '' };
-  tabs.push(tab);
+  placeTab(tab);
   // Fit the view on every size change (coalesced to one per frame) so the text never sits at a stale width;
   // the PTY resize is debounced separately above. A settle fit 150ms later catches fullscreen/maximize
   // animations whose last observer callback fired mid-transition. Hidden tabs are skipped (display:none
@@ -490,7 +500,6 @@ async function newFileTab(project, file) {
   tabEl.onclick = () => activate(id);
   tabEl.onauxclick = e => { if (e.button === 1) closeTab(id); };
   tabEl.querySelector('.close').onclick = e => { e.stopPropagation(); closeTab(id); };
-  $('#tabs').appendChild(tabEl);
   draggable(tabEl);
 
   const t = { id, project, kind: 'file', filePath: file, el, tabEl, state: 'idle', dirty: false, saved: '', mtime: 0, ta: null };
@@ -508,7 +517,7 @@ async function newFileTab(project, file) {
   saveBtn.onclick = () => saveFile(t);
   el.querySelector('.fv-reload').onclick = () => reloadFile(t, true);
   note.querySelector('button').onclick = () => reloadFile(t, true);
-  tabs.push(t);
+  placeTab(t);
   await loadInto(t, await window.deck.readFile(file));
   // Claude edits files constantly: a clean tab quietly follows the disk, a modified one asks first.
   t.timer = setInterval(() => { if (t.id === activeId && document.hasFocus()) checkDisk(t); }, 1500);
@@ -1324,6 +1333,7 @@ window.addEventListener('resize', layoutPreview);
   await loadProjects();
   setSidebar(store.get('sideHidden', false));
   const session = store.get('session', []);
+  restoring = true;
   let first = true;
   for (const s of session) {
     const p = projects.find(x => x.path === s.path);
@@ -1332,5 +1342,6 @@ window.addEventListener('resize', layoutPreview);
   // Nothing to restore: open the project used last with a few Claude tabs.
   const last = sortedProjects()[0];
   if (!tabs.length && last) for (let i = 0; i < START_TABS; i++) await newTab(last, 'claude', i === 0);
+  restoring = false;
   if (!tabs.length) $('#search').focus();
 })();
