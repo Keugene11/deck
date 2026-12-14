@@ -16,6 +16,7 @@ const THEME = {
 };
 
 let projects = [];
+let lastWinResize = 0;     // last window 'resize' event; PTY resizes wait until the window has settled
 let tabs = [];            // { id, project, kind, term, fit, el, tabEl, exited }
 let activeId = null;
 let fontSize = store.get('fontSize', 14);
@@ -153,16 +154,16 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
   // for a moment, and only if it differs from what it was last told: Claude Code redraws on every resize,
   // and a burst of them (fullscreen toggle, divider drag) interleaves half-drawn frames. The final size always goes out.
   let ptySize = `${term.cols}x${term.rows}`, ptyTimer;
-  term.onResize(() => {
-    clearTimeout(ptyTimer);
-    ptyTimer = setTimeout(() => {
+  // Mid-drag (divider or window edge) the PTY is never told: every size Claude Code hears, it prints at for good.
+  const sendPty = () => {
+      if (document.body.classList.contains('resizing') || Date.now() - lastWinResize < 200) { ptyTimer = setTimeout(sendPty, 120); return; }
       const cols = term.cols, rows = term.rows, key = `${cols}x${rows}`;
       if (key === ptySize) return;
       ptySize = key;
       window.deck.resize(id, cols, rows);
       term.refresh(0, rows - 1);
-    }, 90);
-  });
+  };
+  term.onResize(() => { clearTimeout(ptyTimer); ptyTimer = setTimeout(sendPty, 150); });
   term.onTitleChange(title => { tab.tabEl.title = title; });
   el.addEventListener('contextmenu', async e => {
     e.preventDefault();
@@ -820,7 +821,10 @@ $('#quickopen').addEventListener('mousedown', e => { if (e.target.id === 'quicko
 
 const pv = {
   open: store.get('previewOpen', false),
-  width: store.get('previewWidth', 0),
+  // The preview's share of the work area (0..1), not pixels: a fixed pixel width made every window shrink
+  // (un-maximize, snap, leaving fullscreen) come out of the terminal alone, squeezing it to ~38 columns, and
+  // Claude Code hard-wraps whatever it prints at that width, so the transcript stayed garbled after.
+  share: store.get('previewShare', 0) || (store.get('previewWidth', 0) / (window.innerWidth || 1)) || 0,
   urls: store.get('previewUrls', {}),       // project path -> URL of the tab in front (also read for pre-tabs saves)
   saved: store.get('previewTabs', {}),      // project path -> { urls: [...], active: index }: its preview tabs
   phone: store.get('previewPhone', {}),
@@ -894,7 +898,7 @@ function layoutPreview() {
   $('#toggle-preview').classList.toggle('on', on);
   if (on) {
     const total = $('#work').clientWidth || window.innerWidth;
-    const w = Math.max(320, Math.min(pv.width || Math.round(total * 0.48), total - 320));
+    const w = Math.round(Math.max(320, Math.min(total * (pv.share || 0.48), total - 480)));
     $('#preview').style.width = w + 'px';
   }
   requestAnimationFrame(() => { fitViewport(); const t = activeTab(); if (t && t.kind !== 'file') safeFit(t); });
@@ -1355,22 +1359,23 @@ $('#splitter').addEventListener('pointerdown', down => {
   const work = $('#work').getBoundingClientRect();
   document.body.classList.add('resizing');
   const move = e => {
-    pv.width = Math.round(Math.max(320, Math.min(work.right - e.clientX, work.width - 320)));
-    $('#preview').style.width = pv.width + 'px';
+    const w = Math.round(Math.max(320, Math.min(work.right - e.clientX, work.width - 480)));
+    pv.share = w / work.width;
+    $('#preview').style.width = w + 'px';
     fitViewport();
   };
   const up = () => {
     window.removeEventListener('pointermove', move);
     window.removeEventListener('pointerup', up);
     document.body.classList.remove('resizing');
-    store.set('previewWidth', pv.width);
+    store.set('previewShare', pv.share);
     fitViewport();
     const t = activeTab(); if (t && t.kind !== 'file') safeFit(t);
   };
   window.addEventListener('pointermove', move);
   window.addEventListener('pointerup', up);
 });
-window.addEventListener('resize', layoutPreview);
+window.addEventListener('resize', () => { lastWinResize = Date.now(); layoutPreview(); });
 
 // ---------- start ----------
 
