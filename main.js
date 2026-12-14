@@ -236,6 +236,21 @@ const hookServer = http.createServer(async (req, res) => {
       win.webContents.send('preview:open', id, url, { newtab });
       return text(200, !url ? 'Preview shown.' : newtab ? `Opened in a new preview tab: ${url}` : `Opened in the preview: ${url}`);
     }
+    // A row picker under the page: the screens/states/designs of the thing being built, one click apart.
+    // s=Label|url[|phone|pc], repeated, in order. clear=1 removes it. The first screen opens now.
+    if (event === 'screens') {
+      const clear = /^(1|true|yes)$/i.test(u.searchParams.get('clear') || '');
+      const list = u.searchParams.getAll('s').map(x => {
+        const parts = x.split('|'), mode = /^(phone|pc)$/i.test(parts[parts.length - 1]) && parts.length > 2 ? parts.pop().toLowerCase() : '';
+        return { label: parts[0].trim(), url: parts.slice(1).join('|').trim(), mode };
+      }).filter(s => s.label && s.url);
+      if (!clear && !list.length) return text(400, 'Give the screens as s=Label|url (repeat s=… in order; add |phone or |pc to pin a viewport), or clear=1.');
+      const dead = [];
+      for (const s of list) if (isLocal(s.url) && !(await localUp(s.url))) dead.push(s.url);
+      if (dead.length) return text(409, `Nothing is running at ${dead[0]}. Start the server first, then call /screens again.`);
+      win.webContents.send('preview:screens', id, clear ? [] : list);
+      return text(200, clear ? 'Screen picker removed.' : `Screen picker set with ${list.length} screens: ${list.map(s => s.label).join(' · ')}. The first is open now; the person switches with the row under the page or Alt+1..9.`);
+    }
     if (event === 'tabs' || event === 'close') {
       const q = Object.fromEntries(u.searchParams);
       const r = await win.webContents.executeJavaScript(`window.pvApi(${JSON.stringify(id)}, ${JSON.stringify(event)}, ${JSON.stringify(q)})`);
@@ -365,6 +380,7 @@ app.on('web-contents-created', (_e, wc) => {
     // The preview's own tabs. Ctrl+Tab above stays Deck's (switches terminal tabs), so these cycle with Ctrl+PgDn/PgUp.
     else if (input.control && !input.shift && !input.alt && k === 't') { ev.preventDefault(); win?.webContents.send('preview:key', 'tab-new'); }
     else if (input.control && !input.shift && !input.alt && k === 'w') { ev.preventDefault(); win?.webContents.send('preview:key', 'tab-close'); }
+    else if (input.alt && !input.control && !input.shift && /^[1-9]$/.test(k)) { ev.preventDefault(); win?.webContents.send('preview:key', 'screen-' + k); }
     else if (input.control && (k === 'pagedown' || k === 'pageup')) { ev.preventDefault(); win?.webContents.send('preview:key', k === 'pageup' ? 'tab-prev' : 'tab-next'); }
   });
 });

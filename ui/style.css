@@ -224,3 +224,17 @@ body.pv-full #editor { flex: 1; }
 #pv-found .waiting { font-size: 12px; color: var(--working); }
 /* A background tab's Claude updated its preview: a small marker instead of stealing focus. */
 .tab.pv-ready .label::after { content: ' \25CF'; color: var(--accent); font-size: 9px; vertical-align: middle; }
+
+/* Row picker under the preview page (Claude's /screens): every screen of the thing being built, one click apart. */
+#pv-screens { flex: none; display: flex; align-items: center; gap: 2px; height: 38px; padding: 0 6px; background: var(--side); border-top: 1px solid var(--border);
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: none; font: 12px "Segoe UI", system-ui, sans-serif; }
+#pv-screens::-webkit-scrollbar { display: none; }
+#pv-screens[hidden] { display: none; }
+.pv-screen { flex: none; display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px 0 6px; border-radius: 6px; color: var(--fg-dim); white-space: nowrap; }
+.pv-screen i { font-style: normal; min-width: 18px; height: 18px; padding: 0 4px; border-radius: 4px; display: grid; place-items: center; font-size: 11px; background: #2a2a2a; color: var(--fg-dim); }
+.pv-screen em { font-style: normal; font-size: 10.5px; color: var(--fg-dim); opacity: .7; }
+.pv-screen:hover { color: var(--fg); background: #262626; }
+.pv-screen.on { color: #fff; background: var(--selected); }
+.pv-screen.on i { background: var(--accent); color: #fff; }
+.pv-screens-x { flex: none; margin-left: auto; width: 24px; height: 24px; border-radius: 5px; color: var(--fg-dim); font-size: 14px; line-height: 1; }
+.pv-screens-x:hover { color: var(--fg); background: #262626; }

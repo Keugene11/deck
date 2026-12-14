@@ -823,7 +823,8 @@ const pv = {
   width: store.get('previewWidth', 0),
   urls: store.get('previewUrls', {}),       // project path -> URL of the tab in front (also read for pre-tabs saves)
   saved: store.get('previewTabs', {}),      // project path -> { urls: [...], active: index }: its preview tabs
-  phone: store.get('previewPhone', {}),     // project path -> true when shown at phone width, else PC (1280px, scaled)
+  phone: store.get('previewPhone', {}),
+  screens: store.get('previewScreens', {}), // project path -> [{ label, url, mode }]: the row picker under the page     // project path -> true when shown at phone width, else PC (1280px, scaled)
   full: false,                              // preview filling the whole window
   groups: new Map(),                        // project path -> { tabs: [view], active: view }
   seen: new Map(),                          // project path -> Set of local URLs seen in its terminals
@@ -1090,6 +1091,7 @@ async function renderPreview() {
   // Coming back to a project whose front tab isn't loaded yet in this run: load it now.
   if (v.url && !v.wv) { ensureView(p, v); window.deck.previewAttached(p.path, 0); }
   renderPvTabs(p);
+  renderScreens(p);
   const phone = !!pv.phone[p.path];
   $('#pv-stage').classList.toggle('phone', phone);
   $('#pv-stage').classList.toggle('pc', !phone);
@@ -1200,6 +1202,48 @@ window.deck.onPreviewOpen((id, url, opts = {}) => {
   if (url) mark(previewGo(p, url, { ...how, by: t })); else { setPreviewOpen(true); showPreviewFor(p); }
 });
 
+// The row picker: the screens Claude registered for this project (/screens), one button each, under the page.
+// The one whose URL is in the front tab is lit. Clicking (or Alt+1..9) loads it in the front tab.
+function renderScreens(p) {
+  const bar = $('#pv-screens');
+  const list = pv.screens[p.path] || [];
+  bar.hidden = !list.length;
+  if (!list.length) { bar.innerHTML = ''; return; }
+  const cur = pvFor(p).url;
+  bar.innerHTML = '';
+  list.forEach((s, i) => {
+    const b = document.createElement('button');
+    const on = normUrl(s.url) === cur;
+    b.className = 'pv-screen' + (on ? ' on' : '');
+    b.title = `${s.label}${i < 9 ? `  (Alt+${i + 1})` : ''}\n${s.url}`;
+    b.innerHTML = `<i>${i + 1}</i><span></span>${s.mode === 'phone' ? '<em>phone</em>' : ''}`;
+    b.querySelector('span').textContent = s.label;
+    b.onclick = () => pickScreen(p, i);
+    bar.appendChild(b);
+    if (on) requestAnimationFrame(() => b.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+  });
+  const x = document.createElement('button');
+  x.className = 'pv-screens-x'; x.title = 'Remove this row'; x.textContent = '×';
+  x.onclick = () => { delete pv.screens[p.path]; store.set('previewScreens', pv.screens); renderPreview(); };
+  bar.appendChild(x);
+}
+function pickScreen(p, i) {
+  const s = (pv.screens[p.path] || [])[i];
+  if (!s) return;
+  if (s.mode) { pv.phone[p.path] = s.mode === 'phone'; store.set('previewPhone', pv.phone); }
+  previewGo(p, s.url);
+}
+window.deck.onPreviewScreens((id, list) => {
+  const t = tabs.find(x => x.id === id);
+  const p = t?.project || pv.project;
+  if (!p) return;
+  if (list.length) pv.screens[p.path] = list; else delete pv.screens[p.path];
+  store.set('previewScreens', pv.screens);
+  // Same rule as /preview: a session that isn't on screen never pulls the pane over to its project.
+  if (list.length && (!t || !activeTab() || t.id === activeId) && (!activeTab() || activeTab().project.path === p.path)) pickScreen(p, 0);
+  if (pvOnScreen(p)) renderPreview();
+});
+
 // Claude's /tabs and /close (main.js calls this): list or close the preview tabs of the calling session's project.
 // close takes n (1-based, as /tabs numbers them), url (same page), mine=1 (every tab this session opened) or all=1.
 window.pvApi = (id, cmd, q = {}) => {
@@ -1236,6 +1280,7 @@ window.deck.onPreviewKey(k => {
   else if (k === 'tab-new') newPvTabUi();
   else if (k === 'tab-close') closePvTabUi();
   else if (k === 'tab-next' || k === 'tab-prev') cyclePvTab(k === 'tab-prev' ? -1 : 1);
+  else if (k.startsWith('screen-')) { if (pv.project) pickScreen(pv.project, Number(k.slice(7)) - 1); }
   else cycle(k === 'prev' ? -1 : 1);
 });
 
