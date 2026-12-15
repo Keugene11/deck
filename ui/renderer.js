@@ -1232,15 +1232,20 @@ window.deck.onPreviewOpen((id, url, opts = {}) => {
 // Rows are kept per session: two sessions in one folder building different apps each get their own row,
 // shown while you're on that session. pv.screens (per folder) is the fallback, and what survives a restart.
 const sessScreens = new Map();   // terminal tab id -> [{ label, url, mode }]
+// A row only shows under a page from the same site (origin): a row for localhost:4810 never sits under a
+// localhost:4111 tab. Of the rows that fit, the active session's wins, then the front tab owner's, then any.
+const originOf = u => { try { const o = new URL(normUrl(u)).origin; return o === 'null' ? normUrl(u).replace(/[^/]*$/, '') : o; } catch { return ''; } };
 function screensFor(p) {
-  const t = activeTab();
-  if (t && t.project.path === p.path && sessScreens.has(t.id)) return sessScreens.get(t.id);
-  const v = pvFor(p), o = pvOwner(v);
-  if (o && sessScreens.has(o)) return sessScreens.get(o);
-  // The saved per-folder row only when no live session here has its own (e.g. right after a restart):
-  // otherwise it's another session's row and would sit under a page it has nothing to do with.
-  if (tabs.some(t => t.project.path === p.path && sessScreens.has(t.id))) return [];
-  return pv.screens[p.path] || [];
+  const v = pvFor(p), front = originOf(v.url);
+  const fits = l => !!l?.length && (!front || l.some(s => originOf(s.url) === front));
+  const t = activeTab(), o = pvOwner(v), here = tabs.filter(x => x.project.path === p.path && sessScreens.has(x.id));
+  const cands = [];
+  if (t && t.project.path === p.path && sessScreens.has(t.id)) cands.push(sessScreens.get(t.id));
+  if (o && sessScreens.has(o)) cands.push(sessScreens.get(o));
+  for (const x of here) cands.push(sessScreens.get(x.id));
+  // The saved per-folder row only when no live session here has its own (e.g. right after a restart).
+  if (!here.length) cands.push(pv.screens[p.path]);
+  return cands.find(fits) || [];
 }
 function renderScreens(p) {
   const bar = $('#pv-screens');
