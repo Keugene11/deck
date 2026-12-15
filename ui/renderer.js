@@ -257,6 +257,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   if (focus || !activeId) activate(id); else renderProjects();
   safeFit(tab);
   if (live) {
+    if (kind === 'claude') tab.needsRepaint = true;
     window.deck.attach(id);
     // Claude Code redraws on a resize; nudging the size makes it repaint the screen the replay ends on.
     setTimeout(() => { window.deck.resize(id, Math.max(20, term.cols - 1), term.rows); setTimeout(() => window.deck.resize(id, term.cols, term.rows), 150); }, 600);
@@ -370,6 +371,18 @@ function restart(t) {
   window.deck.spawn({ id: t.id, cwd: t.server?.cwd || t.project.path, project: t.project.path, cmd: t.server?.cmd, cols: t.term.cols, rows: t.term.rows, kind: t.kind, meta: { path: t.project.path, name: t.project.name, kind: t.kind, server: t.server } });
 }
 
+// Wipe the terminal and have Claude Code draw it again: a resize makes it reprint the whole conversation. Cleans
+// up a garbled screen (stacked spinner frames, overlapping lines). Ctrl+Shift+L, and once for every session that
+// comes back after a restart, the first time it's on screen.
+function repaint(t) {
+  if (!t?.term || t.exited || t.kind === 'file') return;
+  safeFit(t);
+  const { cols, rows } = t.term;
+  t.term.reset();
+  window.deck.resize(t.id, Math.max(20, cols - 1), rows);
+  setTimeout(() => window.deck.resize(t.id, t.term.cols, t.term.rows), 200);
+}
+
 function safeFit(t) {
   if (t.replaying) return;
   try { t.fit.fit(); t.term.refresh(0, t.term.rows - 1); } catch {}
@@ -392,6 +405,7 @@ function activate(id) {
   if (t) {
     if (t.state === 'done') setState(t, 'idle');
     requestAnimationFrame(() => { if (t.kind === 'file') { t.focus?.(); checkDisk(t); } else { safeFit(t); t.term.focus(); } });
+    if (t.needsRepaint) { t.needsRepaint = false; setTimeout(() => repaint(t), 1200); }
     t.tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   $('#title-path').textContent = t ? t.project.path : '';
@@ -532,6 +546,7 @@ function appKey(e) {
   if (e.ctrlKey && e.shiftKey && k === 't') { if (t) newTab(t.project, 'claude'); else $('#search').focus(); return true; }
   if (e.ctrlKey && e.shiftKey && (e.code === 'Backquote')) { if (t) newTab(t.project, 'shell'); return true; }
   if (e.ctrlKey && e.shiftKey && k === 'w') { if (t) closeTab(t.id); return true; }
+  if (e.ctrlKey && e.shiftKey && k === 'l') { repaint(t); return true; }
   if (e.ctrlKey && k === 'tab') { cycle(e.shiftKey ? -1 : 1); return true; }
   if (e.ctrlKey && !e.shiftKey && /^[1-9]$/.test(e.key)) { const x = tabs[+e.key - 1]; if (x) activate(x.id); return true; }
   if (e.ctrlKey && e.shiftKey && k === 'b') { setSidebar(!document.body.classList.contains('side-hidden')); return true; }

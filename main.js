@@ -339,7 +339,7 @@ const hookSaved = (() => { if (process.env.DECK_SHOT) return {}; try { return JS
 const HOOK_TOKEN = hookSaved.token || crypto.randomBytes(12).toString('hex');
 const HOOK_DIR = path.join(os.tmpdir(), 'deck-hooks');
 const CURL = 'C:/Windows/System32/curl.exe';
-const hookServer = http.createServer(async (req, res) => {
+const hookHandler = async (req, res) => {
   const u = new URL(req.url || '/', 'http://x');
   const [, token, id, event] = u.pathname.split('/');
   if (token !== HOOK_TOKEN || !win) return res.writeHead(204).end();
@@ -429,7 +429,8 @@ const hookServer = http.createServer(async (req, res) => {
     }
   } catch (err) { return text(500, String(err.message || err)); }
   res.writeHead(404).end();
-});
+};
+const hookServer = http.createServer(hookHandler);
 
 // Absolute paths inside a tool call's input (file_path, path, a Bash command...), as C:\\-style paths.
 // Git Bash's /c/... form counts too.
@@ -573,10 +574,36 @@ const hookPort = new Promise(res => {
     if (!process.env.DECK_SHOT) try { fs.writeFileSync(HOOK_FILE, JSON.stringify({ token: HOOK_TOKEN, port })); } catch {}
     res(port);
   };
-  // The last port again if it's free (it is, right after a restart); any port otherwise.
-  hookServer.once('error', () => hookServer.listen(0, '127.0.0.1', done));
-  hookServer.listen(hookSaved.port || 0, '127.0.0.1', done);
+  // The last port again: sessions that survived a restart were told it. Right after an update restart the old
+  // Deck may still hold it for a moment, so keep trying for a while before settling for any port (which strands
+  // those sessions: their hooks fail and their pins and dots stop).
+  let tries = 0;
+  const tryPort = () => {
+    hookServer.once('error', () => { if (++tries < 40) setTimeout(tryPort, 250); else hookServer.listen(0, '127.0.0.1', done); });
+    hookServer.listen(hookSaved.port || 0, '127.0.0.1', done);
+  };
+  tryPort();
 });
+// Sessions still pointed at another port (a Deck that had to fall back to a new one): answer there too. Their
+// hook files (in HOOK_DIR) name the port.
+const legacyPorts = new Map();
+async function listenLegacy() {
+  const main = await hookPort;
+  let files = [];
+  try { files = fs.readdirSync(HOOK_DIR).filter(f => f.endsWith('.json')); } catch {}
+  for (const f of files) {
+    let text = ''; try { text = fs.readFileSync(path.join(HOOK_DIR, f), 'utf8'); } catch {}
+    for (const m of text.matchAll(/127\.0\.0\.1:(\d+)\/([0-9a-f]+)\//g)) {
+      const port = Number(m[1]);
+      if (m[2] !== HOOK_TOKEN || port === main || legacyPorts.has(port)) continue;
+      const srv = http.createServer(hookHandler);
+      legacyPorts.set(port, srv);
+      srv.once('error', () => legacyPorts.delete(port));   // still taken: try again next round
+      srv.listen(port, '127.0.0.1');
+    }
+  }
+}
+if (!process.env.DECK_SHOT) { listenLegacy(); setInterval(listenLegacy, 15000).unref(); }
 
 // A session started by an older Deck sends the prompt hook without the prompt. Its text is in Claude Code's
 // transcript (~/.claude/projects/<folder>/<session>.jsonl): the file in the tab's folder that gets a new typed
@@ -623,14 +650,15 @@ async function promptFromTranscript(id, at) {
 
 async function hookSettings(id) {
   const port = await hookPort;
-  const hook = event => [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/${event}` }] }];
+  // `|| exit 0`: Deck being away for a moment (restarting) is no failure of yours, so Claude never shows one.
+  const hook = event => [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/${event} || exit 0` }] }];
   const file = path.join(HOOK_DIR, `${process.pid}-${id}.json`);
   fs.mkdirSync(HOOK_DIR, { recursive: true });
   fs.writeFileSync(file, JSON.stringify({
     hooks: {
-      UserPromptSubmit: [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/prompt` }] }],
+      UserPromptSubmit: [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/prompt || exit 0` }] }],
       Stop: hook('stop'), StopFailure: hook('stop'), Notification: hook('notify'),
-      PostToolUse: [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/tool` }] }],
+      PostToolUse: [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/tool || exit 0` }] }],
     },
   }));
   return file;
