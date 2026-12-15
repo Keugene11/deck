@@ -164,7 +164,17 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
       term.refresh(0, rows - 1);
   };
   term.onResize(() => { clearTimeout(ptyTimer); ptyTimer = setTimeout(sendPty, 150); });
-  term.onTitleChange(title => { tab.tabEl.title = title; });
+  // Claude Code titles its terminal with what it's working on ("✳ Fix preview tab switching"), with a spinner
+  // glyph in front while busy. That becomes the tab's name, so you can tell sessions apart at a glance;
+  // the project and the full title stay in the hover text. Generic titles ("Claude Code", a shell path) don't.
+  term.onTitleChange(raw => {
+    const title = String(raw || '').replace(/^[\s\u2800-\u28FF✳✶✻✽✢·*⏺●◐◓◑◒…]+/u, '').trim();
+    tab.tabEl.title = `${project.name}${title ? ` · ${title}` : ''}`;
+    if (tab.kind !== 'claude') return;
+    const generic = !title || /^claude( code)?$/i.test(title) || /[\\/]|\.exe$/i.test(title);
+    tab.topic = generic ? '' : title;
+    tab.tabEl.querySelector('.label').textContent = tab.topic || tab.baseLabel;
+  });
   el.addEventListener('contextmenu', async e => {
     e.preventDefault();
     if (term.hasSelection()) { window.deck.writeClipboard(term.getSelection()); term.clearSelection(); }
@@ -181,6 +191,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
   draggable(tabEl);
 
   const tab = { id, project, kind, term, fit, el, tabEl, exited: false, state: 'idle', server, tail: '' };
+  tab.baseLabel = tabEl.querySelector('.label').textContent;
   placeTab(tab);
   // Fit the view on every size change (coalesced to one per frame) so the text never sits at a stale width;
   // the PTY resize is debounced separately above. A settle fit 150ms later catches fullscreen/maximize
