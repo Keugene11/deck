@@ -91,8 +91,18 @@ body.side-hidden #sidebar { display: none; }
 
 #work { flex: 1; display: flex; min-height: 0; }
 #terminals { flex: 1; position: relative; background: var(--bg); min-width: 0; }
-.term { position: absolute; inset: 0; padding: 6px 0 0 10px; display: none; }
-.term.active { display: block; }
+.term { position: absolute; inset: 0; padding: 6px 0 0 10px; display: none; flex-direction: column; }
+.term.active { display: flex; }
+.term .xt { flex: 1; min-height: 0; position: relative; }
+/* Your last message, pinned above the transcript */
+.pin { display: none; flex: none; gap: 8px; align-items: baseline; margin: -6px 0 6px -10px; padding: 5px 12px;
+  background: #252526; border-bottom: 1px solid var(--border); border-left: 2px solid var(--accent);
+  cursor: pointer; font: 12.5px "Segoe UI", system-ui, sans-serif; color: var(--fg); }
+.pin.on { display: flex; }
+.pin:hover { background: var(--hover); }
+.pin .who { flex: none; color: var(--fg-dim); font-size: 11px; font-weight: 600; }
+.pin .txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pin.open .txt { white-space: pre-wrap; overflow: auto; max-height: 40vh; user-select: text; cursor: text; }
 .xterm-viewport { background: var(--bg) !important; }
 
 #empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;

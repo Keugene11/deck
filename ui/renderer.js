@@ -151,6 +151,16 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   const id = live ? live.id : `t${nextId++}`;
   const el = document.createElement('div');
   el.className = 'term';
+  // Your last message to Claude stays pinned above the terminal (filled by the UserPromptSubmit hook), so a
+  // long turn never scrolls it out of sight. Click it to read all of it.
+  const pin = document.createElement('div');
+  pin.className = 'pin';
+  pin.innerHTML = '<span class="who">You</span><span class="txt"></span>';
+  pin.title = 'Your last message. Click to expand';
+  pin.onclick = () => { if (!getSelection().toString()) { pin.classList.toggle('open'); safeFit(tab); } };
+  const xt = document.createElement('div');
+  xt.className = 'xt';
+  el.append(pin, xt);
   $('#terminals').appendChild(el);
 
   const term = new Terminal({
@@ -164,7 +174,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
-  term.open(el);
+  term.open(xt);
   term.attachCustomKeyEventHandler(e => terminalKey(e, term));
   term.registerLinkProvider(fileLinkProvider(term, project));
   term.onData(d => {
@@ -215,7 +225,8 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   tabEl.querySelector('.close').onclick = e => { e.stopPropagation(); closeTab(id); };
   draggable(tabEl);
 
-  const tab = { id, project, kind, term, fit, el, tabEl, exited: false, state: 'idle', server, tail: '' };
+  const tab = { id, project, kind, term, fit, el, pin, tabEl, exited: false, state: 'idle', server, tail: '' };
+  if (live && pins[id]) setPin(tab, pins[id]);   // a session that survived a Deck restart keeps its pin
   tab.baseLabel = tabEl.querySelector('.label').textContent;
   placeTab(tab);
   // Fit the view on every size change (coalesced to one per frame) so the text never sits at a stale width;
@@ -391,6 +402,7 @@ function closeTab(id) {
   const [t] = tabs.splice(i, 1);
   if (t.kind === 'file') clearInterval(t.timer); else { window.deck.kill(id); t.term.dispose(); }
   t.el.remove(); t.tabEl.remove();
+  if (pins[id]) { delete pins[id]; store.set('pins', pins); }
   // Its session is gone: drop the preview tabs it opened in the background (never the one you're looking at).
   for (const [path, g] of pv.groups) {
     const p = t.project?.path === path ? t.project : projects.find(x => x.path === path) || (pv.project?.path === path ? pv.project : null);
@@ -435,6 +447,20 @@ window.deck.onClaudeEvent((id, event) => {
   const t = tabs.find(x => x.id === id);
   if (t && !t.exited) setState(t, event === 'prompt' ? 'working' : 'done');
   if (t && event === 'stop') previewMaybeStale(t.project);
+});
+const pins = store.get('pins', {});   // tab id -> last prompt, for tabs that reattach after an update restart
+function setPin(t, text) {
+  t.pin.querySelector('.txt').textContent = text.trim();
+  t.pin.classList.add('on');
+  t.pin.classList.remove('open');
+  if (t.el.classList.contains('active')) safeFit(t);
+}
+window.deck.onPrompt((id, text) => {
+  const t = tabs.find(x => x.id === id);
+  if (!t || t.kind !== 'claude') return;
+  setPin(t, text);
+  pins[id] = text.slice(0, 20000);
+  store.set('pins', pins);
 });
 // Where a Claude tab's tool calls land (PostToolUse hook): its own project, or another one it was sent into.
 window.deck.onWorkdir((id, paths) => {

@@ -159,7 +159,7 @@ if (process.env.DECK_SHOT) {
     await wait(1500);
     // DECK_STEPS=steps.json: a scripted run instead of opening a project. Each step is { js } (run in the
     // renderer, result logged), { call, tab, body? } (hit this Deck's hook endpoint as the terminal tab whose id the
-    // JS expression `tab` gives, like Claude's curl would) or { wait } ms. Used by scripts/test-preview.js.
+    // JS expression `tab` gives, like Claude's curl would) { wait } ms or { shot: file.png }. Used by scripts/test-preview.js.
     if (process.env.DECK_STEPS) {
       const port = await hookPort;
       const get = url => new Promise(res => http.get(url, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => res(`${r.statusCode} ${b.trim()}`)); }).on('error', e => res(String(e))));
@@ -168,6 +168,7 @@ if (process.env.DECK_SHOT) {
       for (const st of JSON.parse(fs.readFileSync(process.env.DECK_STEPS, 'utf8'))) {
         if (st.wait) await wait(st.wait);
         if (st.detach) { keepSessions = true; await detachHost(); }
+        if (st.shot) for (let i = 0; i < 5; i++) { try { fs.writeFileSync(st.shot, (await win.webContents.capturePage()).toPNG()); break; } catch { await wait(800); } }
         if (st.js) console.log('STEP', st.label || '', await win.webContents.executeJavaScript(st.js));
         if (st.call) { const tid = await win.webContents.executeJavaScript(st.tab || 'activeId'); console.log('CALL', st.call, '->', await (st.body ? post : get)(`http://127.0.0.1:${port}/${HOOK_TOKEN}/${tid}/${st.call}`, st.body)); }
       }
@@ -341,8 +342,19 @@ const hookServer = http.createServer(async (req, res) => {
   const u = new URL(req.url || '/', 'http://x');
   const [, token, id, event] = u.pathname.split('/');
   if (token !== HOOK_TOKEN || !win) return res.writeHead(204).end();
-  if (['prompt', 'stop', 'notify'].includes(event)) {
+  if (['stop', 'notify'].includes(event)) {
     win.webContents.send('claude:event', id, event);
+    return res.writeHead(204).end();
+  }
+  // UserPromptSubmit posts the prompt itself, so the tab can keep your last message pinned above the
+  // transcript. (Sessions started by an older Deck call it without a body: they still show as working.)
+  if (event === 'prompt') {
+    win.webContents.send('claude:event', id, event);
+    let body = '';
+    req.on('data', c => { if (body.length < 200000) body += c; });
+    req.on('end', () => {
+      try { const p = JSON.parse(body).prompt; if (typeof p === 'string' && p.trim()) win.webContents.send('claude:prompt', id, p); } catch {}
+    });
     return res.writeHead(204).end();
   }
   // After every tool call Claude Code posts the call (PostToolUse); the absolute paths in it tell which
@@ -568,7 +580,8 @@ async function hookSettings(id) {
   fs.mkdirSync(HOOK_DIR, { recursive: true });
   fs.writeFileSync(file, JSON.stringify({
     hooks: {
-      UserPromptSubmit: hook('prompt'), Stop: hook('stop'), StopFailure: hook('stop'), Notification: hook('notify'),
+      UserPromptSubmit: [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/prompt` }] }],
+      Stop: hook('stop'), StopFailure: hook('stop'), Notification: hook('notify'),
       PostToolUse: [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/tool` }] }],
     },
   }));
