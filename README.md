@@ -49,8 +49,16 @@ To install it as an app with Desktop and Start menu shortcuts:
 npm run release   # packs dist/Deck-win32-x64, copies it to %LOCALAPPDATA%\Programs\Deck
 ```
 
+### Updating while Deck is open
+
+Run `npm run release` with Deck still open (any Claude tab can do it after changing Deck). The build is
+staged next to the installed one, Deck shows **Update ready · Restart** in its title bar, and one click
+restarts into the new build **with every tab still running**: terminals live in a small background host
+(`ptyhost.js`) that outlives Deck, and the new Deck reattaches to them and replays their recent output.
+Closing Deck normally still ends its sessions. Test: `node scripts/test-survive.js`.
+
 > Every Claude tab starts with permission prompts skipped. Only open folders you trust.
 
 ## Stack
 
-Electron, xterm.js, node-pty, plain HTML/CSS/JS (no framework, no bundler).
+Electron, xterm.js, node-pty (in a separate host process, `ptyhost.js`), plain HTML/CSS/JS (no framework, no bundler).

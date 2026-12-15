@@ -125,8 +125,10 @@ function labelFor(project, kind) {
   return project.name + (same ? ` ${same + 1}` : '');
 }
 
-async function newTab(project, kind = 'claude', focus = true, server = null) {
-  const id = `t${nextId++}`;
+// `live`: a terminal still running in the host from before a Deck restart; the tab reattaches to it
+// (same id, its recent output replayed) instead of starting a new session.
+async function newTab(project, kind = 'claude', focus = true, server = null, live = null) {
+  const id = live ? live.id : `t${nextId++}`;
   const el = document.createElement('div');
   el.className = 'term';
   $('#terminals').appendChild(el);
@@ -209,7 +211,11 @@ async function newTab(project, kind = 'claude', focus = true, server = null) {
   store.set('lastUsed', lastUsed);
   if (focus || !activeId) activate(id); else renderProjects();
   safeFit(tab);
-  await window.deck.spawn({ id, cwd: server?.cwd || project.path, project: project.path, cmd: server?.cmd, cols: term.cols, rows: term.rows, kind });
+  if (live) {
+    window.deck.attach(id);
+    // Claude Code redraws on a resize; nudging the size makes it repaint the screen the replay ends on.
+    setTimeout(() => { window.deck.resize(id, Math.max(20, term.cols - 1), term.rows); setTimeout(() => window.deck.resize(id, term.cols, term.rows), 150); }, 600);
+  } else await window.deck.spawn({ id, cwd: server?.cwd || project.path, project: project.path, cmd: server?.cmd, cols: term.cols, rows: term.rows, kind, meta: { path: project.path, name: project.name, kind, server } });
   saveSession();
   return tab;
 }
@@ -316,7 +322,7 @@ function restart(t) {
   t.exited = false;
   t.tabEl.classList.remove('exited');
   t.term.reset();
-  window.deck.spawn({ id: t.id, cwd: t.server?.cwd || t.project.path, project: t.project.path, cmd: t.server?.cmd, cols: t.term.cols, rows: t.term.rows, kind: t.kind });
+  window.deck.spawn({ id: t.id, cwd: t.server?.cwd || t.project.path, project: t.project.path, cmd: t.server?.cmd, cols: t.term.cols, rows: t.term.rows, kind: t.kind, meta: { path: t.project.path, name: t.project.name, kind: t.kind, server: t.server } });
 }
 
 function safeFit(t) {
@@ -329,6 +335,7 @@ function activate(id) {
   const prev = activeTab();
   if (prev && prev.id !== id && pv.groups.has(prev.project.path)) prev.pvFront = pv.groups.get(prev.project.path).active;
   activeId = id;
+  store.set('liveActive', id);
   for (const t of tabs) {
     const on = t.id === id;
     t.el.classList.toggle('active', on);
@@ -418,7 +425,11 @@ window.deck.onExit((id, code) => {
 });
 
 // Open tabs come back (as fresh sessions) next time Deck starts.
-function saveSession() { store.set('session', tabs.filter(t => t.kind === 'claude' || t.kind === 'shell').map(t => ({ path: t.project.path, kind: t.kind }))); }
+function saveSession() {
+  store.set('session', tabs.filter(t => t.kind === 'claude' || t.kind === 'shell').map(t => ({ path: t.project.path, kind: t.kind })));
+  store.set('liveOrder', tabs.filter(t => t.kind !== 'file').map(t => t.id));
+  store.set('liveActive', activeId);
+}
 
 // ---------- keys ----------
 
@@ -1425,15 +1436,38 @@ window.addEventListener('resize', () => { lastWinResize = Date.now(); layoutPrev
 
 // ---------- start ----------
 
+// A new build staged by `npm run release`: one click swaps it in and restarts, and the sessions keep running.
+const showUpdate = ready => { $('#update').hidden = !ready; };
+window.deck.onUpdate(showUpdate);
+window.deck.updateState().then(showUpdate);
+$('#update').onclick = () => { $('#update').textContent = 'Restarting…'; window.deck.applyUpdate(); };
+
 (async () => {
   await loadProjects();
   setSidebar(store.get('sideHidden', false));
-  const session = store.get('session', []);
   restoring = true;
-  let first = true;
-  for (const s of session) {
-    const p = projects.find(x => x.path === s.path);
-    if (p) { await newTab(p, s.kind, first); first = false; }
+  // After an update restart the sessions are still running in the terminal host: reattach to them, in
+  // the order the tabs had. Otherwise (Deck was closed) reopen the saved tabs as fresh sessions.
+  const live = await window.deck.listLive().catch(() => []);
+  if (live.length) {
+    const order = store.get('liveOrder', []);
+    live.sort((a, b) => (order.indexOf(a.id) + 1 || 1e9) - (order.indexOf(b.id) + 1 || 1e9));
+    nextId = Math.max(nextId, ...live.map(l => Number(String(l.id).slice(1)) + 1 || 1));
+    const wanted = store.get('liveActive', null);
+    for (const l of live) {
+      const m = l.meta || {};
+      const p = projects.find(x => x.path === m.path) || { name: m.name || String(m.path || '').split(/[\\/]/).pop(), path: m.path, mtime: 0 };
+      if (!p.path) continue;
+      await newTab(p, m.kind || 'claude', false, m.server || null, l);
+    }
+    activate((tabs.find(t => t.id === wanted) || tabs[0])?.id ?? null);
+  } else {
+    const session = store.get('session', []);
+    let first = true;
+    for (const s of session) {
+      const p = projects.find(x => x.path === s.path);
+      if (p) { await newTab(p, s.kind, first); first = false; }
+    }
   }
   // Nothing to restore: open the project used last with a few Claude tabs.
   const last = sortedProjects()[0];

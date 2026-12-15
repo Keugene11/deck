@@ -24,6 +24,10 @@ button:hover { color: var(--fg); background: var(--hover); }
   display: flex; align-items: center; gap: 10px; padding: 0 12px; -webkit-app-region: drag; }
 .app-name { font-weight: 600; color: var(--fg); }
 #title-path { color: var(--fg-dim); }
+#update { -webkit-app-region: no-drag; margin-left: auto; margin-right: 140px; height: 24px; padding: 0 10px; border-radius: 4px;
+  background: #0e639c; color: #fff; font-size: 12px; }
+#update:hover { background: #1177bb; color: #fff; }
+#update[hidden] { display: none; }
 
 #main { display: flex; height: calc(100% - 35px); }
 body.side-hidden #sidebar { display: none; }

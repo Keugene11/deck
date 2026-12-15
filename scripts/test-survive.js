@@ -1,0 +1,54 @@
+// Sessions survive a Deck restart: Deck A starts a shell tab and detaches (as an update restart does),
+// Deck B starts against the same terminal host, finds the tab, sees its old output and can still type
+// into it. Then B quits normally, which must end the session and the host. Uses a private host pipe and
+// throwaway profile, never the real Deck's. Run: node scripts/test-survive.js
+const { spawn, execSync } = require('child_process');
+const fs = require('fs'), path = require('path'), os = require('os');
+const electron = require('electron');
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-survive-'));
+const pipe = `test-${process.pid}`;   // DECK_PIPE: names the private host's state file
+// Waits for Electron's own exit, not its stdio: the terminal host it starts outlives it on purpose.
+const run = (steps, label) => new Promise((resolve, reject) => {
+  const f = path.join(dir, `${label}.json`);
+  fs.writeFileSync(f, JSON.stringify(steps));
+  const log = path.join(dir, `${label}.log`), fd = fs.openSync(log, 'w');
+  const p = spawn(electron, ['.'], { cwd: path.join(__dirname, '..'), stdio: ['ignore', fd, fd],
+    env: { ...process.env, DECK_SHOT: path.join(dir, `${label}.png`), DECK_STEPS: f, DECK_PIPE: pipe } });
+  const timer = setTimeout(() => { p.kill(); reject(new Error(`${label} timed out`)); }, 90000);
+  p.on('exit', () => { clearTimeout(timer); fs.closeSync(fd); resolve(fs.readFileSync(log, 'utf8').split('\n').filter(l => l.startsWith('STEP')).map(l => l.replace(/^STEP\s*/, '').trim())); });
+});
+const state = path.join(process.env.LOCALAPPDATA, 'Deck', `ptyhost-${pipe}.json`);
+const hostAlive = () => { try { process.kill(JSON.parse(fs.readFileSync(state, 'utf8')).pid, 0); return true; } catch { return false; } };
+
+(async () => {
+const a = await run([
+  { wait: 2500 },
+  { label: 'clean', js: `(async () => { for (const t of [...tabs]) closeTab(t.id); await newTab(projects[0], 'shell', true); return tabs.map(t => t.id).join(',') })()` },
+  { wait: 3000 },
+  { label: 'typed', js: `window.deck.write(activeId, 'echo BEFORE-' + 'RESTART\\r'), 'ok'` },
+  { wait: 2000 },
+  { label: 'idA', js: 'activeId' },
+  { detach: true },
+], 'a');
+console.log('A:', a);
+const idA = a.find(l => l.startsWith('idA'))?.split(' ').pop();
+const aliveBetween = hostAlive();
+console.log('host alive between Decks:', aliveBetween);
+
+const b = await run([
+  { wait: 5000 },
+  { label: 'idsB', js: `tabs.map(t => t.id + ':' + t.kind).join(',')` },
+  { label: 'replay', js: `(() => { const t = activeTab(); const b = t.term.buffer.active; let s = ''; for (let i = 0; i < b.length; i++) s += b.getLine(i)?.translateToString(true) + '\\n'; return /BEFORE-RESTART/.test(s) })()` },
+  { label: 'typed', js: `window.deck.write(activeId, 'echo AFTER-' + 'RESTART\\r'), 'ok'` },
+  { wait: 2500 },
+  { label: 'live', js: `(() => { const b = activeTab().term.buffer.active; let s = ''; for (let i = 0; i < b.length; i++) s += b.getLine(i)?.translateToString(true) + '\\n'; return /AFTER-RESTART/.test(s) })()` },
+], 'b');
+console.log('B:', b);
+execSync('powershell -NoProfile -Command "Start-Sleep 4"');
+const aliveAfter = hostAlive();
+console.log('host alive after a normal quit:', aliveAfter);
+
+const ok = aliveBetween && b.some(l => l.startsWith('idsB') && l.includes(idA + ':shell')) && b.includes('replay true') && b.includes('live true') && !aliveAfter;
+console.log(ok ? 'PASS' : 'FAIL');
+process.exit(ok ? 0 : 1);
+})().catch(e => { console.error(e.message); process.exit(1); });

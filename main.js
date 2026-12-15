@@ -3,8 +3,8 @@ const { app, BrowserWindow, ipcMain, clipboard, shell, dialog, webContents } = r
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { execFile } = require('child_process');
-const pty = require('@lydell/node-pty');
+const { execFile, spawn } = require('child_process');
+const net = require('net');
 const http = require('http');
 const crypto = require('crypto');
 
@@ -17,10 +17,111 @@ const PARALLEL_RULES = path.join(__dirname, 'parallel.md');
 // ...and that a live preview sits next to its terminal, with $DECK_PREVIEW to drive it (see preview.md).
 const PREVIEW_RULES = path.join(__dirname, 'preview.md');
 
-if (!process.env.DECK_SHOT && !app.requestSingleInstanceLock()) app.quit();
+const secondInstance = !process.env.DECK_SHOT && !app.requestSingleInstanceLock();
+if (secondInstance) app.quit();
 
 let win;
-const terms = new Map(); // id -> pty
+const terms = new Set(); // ids of terminals this Deck knows the host is running
+
+// ---------- terminal host ----------
+// Terminals run in ptyhost.js, a background process that outlives Deck, so an update restart (or a crash)
+// never kills a Claude session: the next Deck reconnects and replays each terminal's output.
+// Screenshot/test runs (DECK_SHOT) get a private host that dies with them, never the real one.
+const HOST_STATE = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'Deck', `ptyhost-${process.env.DECK_PIPE || (process.env.DECK_SHOT ? `shot-${process.pid}` : 'main')}.json`);
+let host = null, hostQueue = [], hostRid = 0, keepSessions = false;
+const hostWaiters = new Map();
+const hostSend = m => { if (host && !host.destroyed) host.write(JSON.stringify(m) + '\n'); else hostQueue.push(m); };
+
+// The host runs from its own copy under %LOCALAPPDATA%\Deck\ptyhost\<version>, never from Deck's install
+// folder: a running host would lock the files an update has to replace.
+function hostScript() {
+  const src = path.join(__dirname, 'ptyhost.js');
+  const ptyPkg = path.join(__dirname, 'node_modules', '@lydell');
+  const ver = fs.readFileSync(path.join(ptyPkg, 'node-pty', 'package.json'), 'utf8').match(/"version":\s*"([^"]+)"/)?.[1] || '0';
+  const hash = crypto.createHash('sha1').update(fs.readFileSync(src)).update(ver).digest('hex').slice(0, 10);
+  const dir = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'Deck', 'ptyhost', hash);
+  if (!fs.existsSync(path.join(dir, 'ready'))) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(src, path.join(dir, 'ptyhost.js'));
+    fs.cpSync(ptyPkg, path.join(dir, 'node_modules', '@lydell'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'ready'), ver);
+  }
+  // Older host versions: removed once no host runs from them (a running one keeps its files locked).
+  for (const old of fs.readdirSync(path.dirname(dir))) if (old !== hash) try { fs.rmSync(path.join(path.dirname(dir), old), { recursive: true }); } catch {}
+  return path.join(dir, 'ptyhost.js');
+}
+
+function launchHost() {
+  const script = hostScript();
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/^ELECTRON_/i.test(k)) delete env[k];
+  // Plain Node if it's installed; otherwise Deck's own runtime in Node mode.
+  const node = (env.PATH || env.Path || '').split(';').map(d => path.join(d, 'node.exe')).find(f => { try { return fs.statSync(f).isFile(); } catch { return false; } });
+  if (!node) env.ELECTRON_RUN_AS_NODE = '1';
+  // Started by PowerShell's Start-Process (ShellExecute), so it inherits none of Deck's handles and isn't
+  // Deck's child: it must outlive Deck.
+  const q = v => `'${String(v).replace(/'/g, "''")}'`;
+  const cmd = `Start-Process -WindowStyle Hidden -WorkingDirectory ${q(path.dirname(script))} -FilePath ${q(node || process.execPath)} -ArgumentList ${q(`"${script}" "${HOST_STATE}"`)}`;
+  spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { stdio: 'ignore', windowsHide: true, env }).unref();
+}
+
+function connectHost() {
+  return new Promise((resolve, reject) => {
+    let launched = false, tries = 0;
+    const attempt = () => {
+      let st = null;
+      try { st = JSON.parse(fs.readFileSync(HOST_STATE, 'utf8')); } catch {}
+      if (!st) return retry();
+      const sock = net.connect(st.port, '127.0.0.1');
+      sock.once('connect', () => {
+        sock.write(JSON.stringify({ t: 'hello', token: st.token }) + '\n');
+        host = sock;
+        sock.setEncoding('utf8');
+        let pending = '';
+        sock.on('data', chunk => {
+          pending += chunk;
+          let i;
+          while ((i = pending.indexOf('\n')) >= 0) {
+            const line = pending.slice(0, i);
+            pending = pending.slice(i + 1);
+            let m; try { m = JSON.parse(line); } catch { continue; }
+            if (m.t === 'data') win?.webContents.send('pty:data', m.id, m.data);
+            else if (m.t === 'exit') { terms.delete(m.id); win?.webContents.send('pty:exit', m.id, m.code); }
+            else if (m.t === 'list') { hostWaiters.get(m.rid)?.(m.items); hostWaiters.delete(m.rid); }
+          }
+        });
+        sock.on('close', () => {
+          if (host !== sock) return;
+          host = null;
+          // The host itself died: its terminals went with it.
+          for (const id of terms) win?.webContents.send('pty:exit', id, -1);
+          terms.clear();
+          if (!quitting) hostReady = connectHost().catch(() => {});
+        });
+        sock.on('error', () => {});
+        for (const m of hostQueue.splice(0)) hostSend(m);
+        resolve();
+      });
+      sock.once('error', () => { sock.destroy(); retry(); });
+    };
+    const retry = () => {
+      if (!launched) { launched = true; try { fs.rmSync(HOST_STATE, { force: true }); fs.mkdirSync(path.dirname(HOST_STATE), { recursive: true }); launchHost(); } catch (err) { return reject(err); } }
+      if (++tries > 80) return reject(new Error('Terminal host did not start'));
+      setTimeout(attempt, 150);
+    };
+    attempt();
+  });
+}
+let quitting = false;
+let hostReady = secondInstance ? Promise.resolve() : connectHost().catch(err => console.error('ptyhost:', err));
+// Tell the host to keep the terminals for the next Deck, and wait until it has heard. Without this, Deck
+// going away (closed, or crashed) ends its sessions, as it always did.
+const detachHost = () => new Promise(res => { if (!host || host.destroyed) return res(); host.write(JSON.stringify({ t: 'detach' }) + '\n', () => res()); setTimeout(res, 1000); });
+const hostList = async () => {
+  await hostReady;
+  const rid = ++hostRid;
+  return new Promise(res => { hostWaiters.set(rid, res); hostSend({ t: 'list', rid }); setTimeout(() => { if (hostWaiters.delete(rid)) res([]); }, 3000); });
+};
 
 function createWindow() {
   win = new BrowserWindow({
@@ -44,8 +145,7 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'ui', 'index.html'));
   if (process.env.DECK_SHOT) win.webContents.on('console-message', e => console.log('RENDERER', e.message));
   win.on('closed', () => {
-    for (const p of terms.values()) try { p.kill(); } catch {}
-    terms.clear();
+    // Closing Deck drops the pipe, and the host ends the sessions (unless an update restart detached first).
     win = null;
   });
 }
@@ -65,6 +165,7 @@ if (process.env.DECK_SHOT) {
       const get = url => new Promise(res => http.get(url, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => res(`${r.statusCode} ${b.trim()}`)); }).on('error', e => res(String(e))));
       for (const st of JSON.parse(fs.readFileSync(process.env.DECK_STEPS, 'utf8'))) {
         if (st.wait) await wait(st.wait);
+        if (st.detach) { keepSessions = true; await detachHost(); }
         if (st.js) console.log('STEP', st.label || '', await win.webContents.executeJavaScript(st.js));
         if (st.call) { const tid = await win.webContents.executeJavaScript(st.tab || 'activeId'); console.log('CALL', st.call, '->', await get(`http://127.0.0.1:${port}/${HOOK_TOKEN}/${tid}/${st.call}`)); }
       }
@@ -228,7 +329,10 @@ function cleanEnv() {
 
 // Each Claude tab gets hooks (through --settings) that tell Deck when a prompt is
 // sent and when Claude stops or wants attention, so the tab can show working/done.
-const HOOK_TOKEN = crypto.randomBytes(12).toString('hex');
+// Token and port persist across Deck restarts: sessions that survived one still call the same address.
+const HOOK_FILE = path.join(app.getPath('userData'), 'hook.json');
+const hookSaved = (() => { if (process.env.DECK_SHOT) return {}; try { return JSON.parse(fs.readFileSync(HOOK_FILE, 'utf8')); } catch { return {}; } })();
+const HOOK_TOKEN = hookSaved.token || crypto.randomBytes(12).toString('hex');
 const HOOK_DIR = path.join(os.tmpdir(), 'deck-hooks');
 const CURL = 'C:/Windows/System32/curl.exe';
 const hookServer = http.createServer(async (req, res) => {
@@ -421,7 +525,16 @@ ipcMain.handle('preview:detect', (_e, root) => {
   if (has(root, 'index.html')) return { file: 'file:///' + path.join(root, 'index.html').replace(/\\/g, '/'), label: 'index.html' };
   return null;
 });
-const hookPort = new Promise(res => hookServer.listen(0, '127.0.0.1', () => res(hookServer.address().port)));
+const hookPort = new Promise(res => {
+  const done = () => {
+    const port = hookServer.address().port;
+    if (!process.env.DECK_SHOT) try { fs.writeFileSync(HOOK_FILE, JSON.stringify({ token: HOOK_TOKEN, port })); } catch {}
+    res(port);
+  };
+  // The last port again if it's free (it is, right after a restart); any port otherwise.
+  hookServer.once('error', () => hookServer.listen(0, '127.0.0.1', done));
+  hookServer.listen(hookSaved.port || 0, '127.0.0.1', done);
+});
 
 async function hookSettings(id) {
   const port = await hookPort;
@@ -433,7 +546,10 @@ async function hookSettings(id) {
   }));
   return file;
 }
+app.on('before-quit', () => { quitting = true; });
+app.on('will-quit', () => { try { host?.destroy(); } catch {} hookServer.close(); });
 app.on('quit', () => {
+  if (keepSessions) return;   // surviving sessions still use their hook files
   for (const f of fs.readdirSync(HOOK_DIR, { withFileTypes: true }).filter(f => f.name.startsWith(`${process.pid}-`))) {
     try { fs.rmSync(path.join(HOOK_DIR, f.name)); } catch {}
   }
@@ -459,7 +575,7 @@ function systemPromptFile() {
   return file;
 }
 
-ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind, cmd, project }) => {
+ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind, cmd, project, meta }) => {
   await nextSpawnSlot();
   const env = cleanEnv();
   tabProject.set(id, project || cwd);
@@ -473,26 +589,47 @@ ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind, cmd, project
     [file, args] = [CLAUDE, ['--dangerously-skip-permissions', '--settings', await hookSettings(id), '--append-system-prompt-file', systemPromptFile()]];
     env.DECK_PREVIEW = `http://127.0.0.1:${await hookPort}/${HOOK_TOKEN}/${id}`;
   }
-  const p = pty.spawn(file, args, {
-    name: 'xterm-256color',
-    cwd,
-    cols: cols || 120,
-    rows: rows || 30,
-    env,
-  });
-  terms.set(id, p);
-  p.onData(data => win && win.webContents.send('pty:data', id, data));
-  p.onExit(({ exitCode }) => {
-    terms.delete(id);
-    if (win) win.webContents.send('pty:exit', id, exitCode);
-  });
+  await hostReady;
+  hostSend({ t: 'spawn', id, file, args, opts: { name: 'xterm-256color', cwd, cols: cols || 120, rows: rows || 30, env }, meta: meta || {} });
+  terms.add(id);
   return true;
 });
 
-ipcMain.on('pty:write', (_e, id, data) => terms.get(id)?.write(data));
+// Terminals still running in the host from before a restart; the renderer turns them back into tabs.
+ipcMain.handle('pty:list', async () => {
+  const items = await hostList();
+  for (const it of items) { if (!it.exited) terms.add(it.id); if (it.meta?.project) tabProject.set(it.id, it.meta.project); }
+  return items;
+});
+ipcMain.on('pty:attach', (_e, id) => hostSend({ t: 'attach', id }));
+ipcMain.on('pty:write', (_e, id, data) => hostSend({ t: 'write', id, data }));
 ipcMain.on('os:build', e => { e.returnValue = Number(os.release().split('.')[2]) || 0; });
-ipcMain.on('pty:resize', (_e, id, cols, rows) => { try { terms.get(id)?.resize(cols, rows); } catch {} });
-ipcMain.on('pty:kill', (_e, id) => { try { terms.get(id)?.kill(); } catch {} terms.delete(id); });
+ipcMain.on('pty:resize', (_e, id, cols, rows) => hostSend({ t: 'resize', id, cols, rows }));
+ipcMain.on('pty:kill', (_e, id) => { hostSend({ t: 'kill', id }); terms.delete(id); });
+
+// ---------- updates ----------
+// `npm run release` while Deck is open stages the new build next to the installed one (<install>.next,
+// with a READY file written last). Deck notices and offers a restart: a small script waits for Deck to
+// exit, swaps the folders and starts it again. The terminals live in the host, so every session survives.
+const INSTALL_DIR = path.dirname(process.execPath);
+const NEXT_DIR = INSTALL_DIR + '.next';
+let updateTold = false;
+if (app.isPackaged && !process.env.DECK_SHOT) setInterval(() => {
+  const ready = fs.existsSync(path.join(NEXT_DIR, 'READY'));
+  if (ready !== updateTold) { updateTold = ready; win?.webContents.send('deck:update', ready); }
+}, 3000);
+ipcMain.handle('deck:update-state', () => updateTold);
+ipcMain.on('deck:update-apply', () => {
+  if (!fs.existsSync(path.join(NEXT_DIR, 'READY'))) return;
+  const script = path.join(os.tmpdir(), `deck-update-${Date.now()}.ps1`);
+  fs.copyFileSync(path.join(__dirname, 'scripts', 'update-swap.ps1'), script);   // the install folder is about to be replaced
+  spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script, '-Exe', process.execPath, '-Dest', INSTALL_DIR, '-Next', NEXT_DIR],
+    { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  keepSessions = true;
+  detachHost().then(() => app.quit());
+});
+// Restart Deck in place (e.g. after editing it while running from source): sessions survive the same way.
+ipcMain.on('deck:relaunch', () => { keepSessions = true; detachHost().then(() => { app.relaunch(); app.quit(); }); });
 
 ipcMain.handle('clip:read', () => clipboard.readText());
 ipcMain.on('clip:write', (_e, text) => clipboard.writeText(text));
