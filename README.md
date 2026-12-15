@@ -24,6 +24,7 @@ A desktop app for running many Claude Code sessions at once. Your projects are l
 | Ctrl+Shift+T | New Claude tab in the same project |
 | Ctrl+Shift+` | New PowerShell tab in the same project |
 | Ctrl+Shift+W | Close tab |
+| Ctrl+Shift+L | Redraw a garbled terminal |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+1…9 | Go to tab |
 | Ctrl+Shift+O | Open Folder (Windows picker) |
