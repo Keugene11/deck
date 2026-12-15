@@ -68,7 +68,7 @@ function handle(m) {
     case 'write': if (t && !t.exited) t.p.write(m.data); return;
     case 'resize': if (t && !t.exited) try { t.p.resize(m.cols, m.rows); } catch {} return;
     case 'kill': if (t) { if (!t.exited) try { t.p.kill(); } catch {} terms.delete(m.id); } checkIdle(); return;
-    case 'list': send({ t: 'list', rid: m.rid, items: [...terms].map(([id, x]) => ({ id, meta: x.meta, exited: x.exited, code: x.code })) }); return;
+    case 'list': send({ t: 'list', rid: m.rid, items: [...terms].map(([id, x]) => ({ id, meta: x.meta, exited: x.exited, code: x.code, size: x.p ? x.p.cols + 'x' + x.p.rows : '' })) }); return;
     case 'attach':
       if (!t) return;
       send({ t: 'data', id: m.id, data: t.buf.join(''), replay: true });

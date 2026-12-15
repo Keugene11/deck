@@ -356,6 +356,7 @@ const hookServer = http.createServer(async (req, res) => {
     req.on('end', () => {
       let p = null;
       try { p = JSON.parse(body).prompt; } catch {}
+      if (typeof p === 'string' && notTyped(p)) return;
       if (typeof p === 'string' && p.trim()) return win.webContents.send('claude:prompt', id, p);
       promptFromTranscript(id, Date.now()).then(t => { if (t && win) win.webContents.send('claude:prompt', id, t); });
     });
@@ -580,6 +581,8 @@ const hookPort = new Promise(res => {
 // A session started by an older Deck sends the prompt hook without the prompt. Its text is in Claude Code's
 // transcript (~/.claude/projects/<folder>/<session>.jsonl): the file in the tab's folder that gets a new typed
 // message right now. Once found, the tab keeps that file.
+// Claude Code also submits things you didn't type (background task notices, slash-command wrappers).
+const notTyped = t => /^\s*<(task-notification|system-reminder|command-|local-command|bash-)/.test(t);
 const tabTranscript = new Map();   // tab id -> transcript path
 const CLAUDE_PROJECTS = process.env.DECK_CLAUDE_PROJECTS || path.join(os.homedir(), '.claude', 'projects');
 function lastTyped(file, since) {
@@ -595,7 +598,7 @@ function lastTyped(file, since) {
     if (e.type !== 'user' || e.isMeta || e.isSidechain || Date.parse(e.timestamp) < since) continue;
     const c = e.message?.content;
     const t = typeof c === 'string' ? c : Array.isArray(c) && !c.some(x => x.type === 'tool_result') ? c.filter(x => x.type === 'text').map(x => x.text).join('\n') : '';
-    if (t.trim() && !/^\s*<(command-|local-command|system-reminder|bash-)/.test(t)) return t;
+    if (t.trim() && !notTyped(t)) return t;
   }
   return null;
 }

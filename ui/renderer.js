@@ -228,6 +228,15 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   draggable(tabEl);
 
   const tab = { id, project, kind, term, fit, el, pin, tabEl, exited: false, state: 'idle', server, tail: '' };
+  // A reattached session's replay was drawn for the size its terminal had then: replay it at exactly that size
+  // (Claude Code's redraws erase by counting lines, so at another size every old frame piles up), then fit.
+  const was = live && /^(\d+)x(\d+)$/.exec(live.size || '');
+  if (was) {
+    tab.replaying = true;
+    ptySize = live.size;   // the PTY is already this size: don't echo it back
+    term.resize(Number(was[1]), Number(was[2]));
+    setTimeout(() => { if (tab.replaying) { tab.replaying = false; safeFit(tab); } }, 4000);
+  }
   if (live && pins[id]) setPin(tab, pins[id]);   // a session that survived a Deck restart keeps its pin
   tab.baseLabel = tabEl.querySelector('.label').textContent;
   placeTab(tab);
@@ -362,6 +371,7 @@ function restart(t) {
 }
 
 function safeFit(t) {
+  if (t.replaying) return;
   try { t.fit.fit(); t.term.refresh(0, t.term.rows - 1); } catch {}
 }
 
@@ -431,6 +441,7 @@ function setFontSize(n) {
 window.deck.onData((id, data) => {
   const t = tabs.find(x => x.id === id);
   if (!t) return;
+  if (t.replaying) { t.term.write(data, () => { t.replaying = false; if (t.el.classList.contains('active')) safeFit(t); }); return; }
   t.term.write(data);
   if (t.kind !== 'file') sniffUrls(t, data);
 });
