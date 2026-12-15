@@ -651,10 +651,16 @@ ipcMain.on('deck:update-apply', () => {
   if (!fs.existsSync(path.join(NEXT_DIR, 'READY'))) return;
   const script = path.join(os.tmpdir(), `deck-update-${Date.now()}.ps1`);
   fs.copyFileSync(path.join(__dirname, 'scripts', 'update-swap.ps1'), script);   // the install folder is about to be replaced
-  spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script, '-Exe', process.execPath, '-Dest', INSTALL_DIR, '-Next', NEXT_DIR],
-    { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-  keepSessions = true;
-  detachHost().then(() => app.quit());
+  // A plain child (even detached) is killed when Deck exits, before it can swap anything: that's why
+  // "Restart" closed Deck and left the update staged. Like the terminal host, the script is started through
+  // Start-Process so it isn't Deck's child, and Deck quits only once it has been handed off.
+  const q = v => `'${String(v).replace(/'/g, "''")}'`, dq = v => `"${v}"`;
+  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', dq(script), '-Exe', dq(process.execPath), '-Dest', dq(INSTALL_DIR), '-Next', dq(NEXT_DIR)].join(' ');
+  const launcher = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Start-Process -WindowStyle Hidden -FilePath powershell.exe -ArgumentList ${q(args)}`], { stdio: 'ignore', windowsHide: true });
+  let quit = false;
+  const go = () => { if (quit) return; quit = true; keepSessions = true; detachHost().then(() => app.quit()); };
+  launcher.on('exit', go); launcher.on('error', go);
+  setTimeout(go, 8000);
 });
 // Restart Deck in place (e.g. after editing it while running from source): sessions survive the same way.
 ipcMain.on('deck:relaunch', () => { keepSessions = true; detachHost().then(() => { app.relaunch(); app.quit(); }); });
