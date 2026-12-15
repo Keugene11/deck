@@ -338,7 +338,8 @@ function activate(id) {
   renderProjects();
   renderFileTree();
   showPreviewFor(t?.project || null);
-  const back = bring || t?.pvFront;
+  const own = t && groupFor(t.project).tabs.filter(v => pvOwner(v) === t.id).sort((a, b) => (b.usedAt || 0) - (a.usedAt || 0))[0];
+  const back = bring || t?.pvFront || own;
   if (back && groupFor(t.project).tabs.includes(back) && groupFor(t.project).active !== back) selectPvTab(t.project, back);
 }
 
@@ -1025,6 +1026,7 @@ function cyclePvTab(dir) {
 // A Claude session gets at most this many preview tabs. Past that, its least recently used tab (never the one
 // you're looking at) takes the new page instead of piling up another tab.
 const PV_PER_SESSION = 2;
+const pvOwner = v => v?.owner || v?.opener || '';
 function sessionPvTab(project, by) {
   const g = groupFor(project);
   const mine = g.tabs.filter(x => x !== g.active && (x.opener === by.id || x.owner === by.id));
@@ -1044,8 +1046,15 @@ function previewGo(project, raw, { show = true, newTab = false, match = false, q
     v = own || (match && g.tabs.find(x => x !== g.active && !x.owner && x.url && sameDoc(x.url, url))) || sessionPvTab(project, quiet);
     v.owner = quiet.id; quiet.pvView = v;
   } else {
+    // A session never loads its page over a tab another live session put there: sessions in one folder often
+    // build different apps (one on Watcher, one on Latch), and that was the preview "switching projects".
+    const theirs = x => by && pvOwner(x) && pvOwner(x) !== by.id && tabs.some(t => t.id === pvOwner(x));
+    const front = theirs(g.active) ? null : g.active;
     v = newTab && g.active.url ? (by ? sessionPvTab(project, by) : addPvTab(project)) :   // an empty tab in front takes it instead
-      newTab ? g.active : (match && g.tabs.find(x => x.url && sameDoc(x.url, url))) || g.active;
+      newTab ? g.active :
+      (match && g.tabs.find(x => x.url && sameDoc(x.url, url) && !theirs(x))) ||
+      front || (by.pvView && g.tabs.includes(by.pvView) && !theirs(by.pvView) ? by.pvView : sessionPvTab(project, by));
+    if (by) { v.opener = by.id; by.pvView = v; }
   }
   v.url = url; v.stale = false; v.retries = 0; v.failed = null; v.usedAt = Date.now();
   if (!v.wv) ensureView(project, v);
@@ -1056,6 +1065,7 @@ function previewGo(project, raw, { show = true, newTab = false, match = false, q
     if (pvOnScreen(project)) renderPvTabs(project);
     return v;
   }
+  if (by && v.ready) window.deck.previewOwned(by.id, v.wcId);   // its /shot and /console follow its own page
   if (g.active !== v) selectPvTab(project, v); else savePvTabs(project);
   if (show && !pv.open) setPreviewOpen(true);
   if (pvOnScreen(project)) renderPreview();
@@ -1208,9 +1218,22 @@ window.deck.onPreviewOpen((id, url, opts = {}) => {
 
 // The row picker: the screens Claude registered for this project (/screens), one button each, under the page.
 // The one whose URL is in the front tab is lit. Clicking (or Alt+1..9) loads it in the front tab.
+// Rows are kept per session: two sessions in one folder building different apps each get their own row,
+// shown while you're on that session. pv.screens (per folder) is the fallback, and what survives a restart.
+const sessScreens = new Map();   // terminal tab id -> [{ label, url, mode }]
+function screensFor(p) {
+  const t = activeTab();
+  if (t && t.project.path === p.path && sessScreens.has(t.id)) return sessScreens.get(t.id);
+  const v = pvFor(p), o = pvOwner(v);
+  if (o && sessScreens.has(o)) return sessScreens.get(o);
+  // The saved per-folder row only when no live session here has its own (e.g. right after a restart):
+  // otherwise it's another session's row and would sit under a page it has nothing to do with.
+  if (tabs.some(t => t.project.path === p.path && sessScreens.has(t.id))) return [];
+  return pv.screens[p.path] || [];
+}
 function renderScreens(p) {
   const bar = $('#pv-screens');
-  const list = pv.screens[p.path] || [];
+  const list = screensFor(p);
   bar.hidden = !list.length;
   if (!list.length) { bar.innerHTML = ''; return; }
   const cur = pvFor(p).url;
@@ -1228,23 +1251,30 @@ function renderScreens(p) {
   });
   const x = document.createElement('button');
   x.className = 'pv-screens-x'; x.title = 'Remove this row'; x.textContent = '×';
-  x.onclick = () => { delete pv.screens[p.path]; store.set('previewScreens', pv.screens); renderPreview(); };
+  x.onclick = () => { const t = activeTab(); if (t) sessScreens.delete(t.id); delete pv.screens[p.path]; store.set('previewScreens', pv.screens); renderPreview(); };
   bar.appendChild(x);
 }
-function pickScreen(p, i) {
-  const s = (pv.screens[p.path] || [])[i];
+function pickScreen(p, i, by = null) {
+  const list = by && sessScreens.has(by.id) ? sessScreens.get(by.id) : screensFor(p);
+  const s = list[i];
   if (!s) return;
   if (s.mode) { pv.phone[p.path] = s.mode === 'phone'; store.set('previewPhone', pv.phone); }
-  previewGo(p, s.url);
+  // Into the tab of the session the row belongs to, never over another session's page.
+  const owner = by || tabs.find(t => sessScreens.get(t.id) === list) || null;
+  previewGo(p, s.url, owner ? { by: owner } : {});
 }
 window.deck.onPreviewScreens((id, list) => {
   const t = tabs.find(x => x.id === id);
   const p = t?.project || pv.project;
   if (!p) return;
   if (list.length) pv.screens[p.path] = list; else delete pv.screens[p.path];
+  if (t) { if (list.length) sessScreens.set(t.id, list); else sessScreens.delete(t.id); }
   store.set('previewScreens', pv.screens);
   // Same rule as /preview: a session that isn't on screen never pulls the pane over to its project.
-  if (list.length && (!t || !activeTab() || t.id === activeId) && (!activeTab() || activeTab().project.path === p.path)) pickScreen(p, 0);
+  // It still gets its first screen loaded into its own tab, waiting for when you go to it.
+  if (!list.length) { if (pvOnScreen(p)) renderPreview(); return; }
+  if ((!t || !activeTab() || t.id === activeId) && (!activeTab() || activeTab().project.path === p.path)) pickScreen(p, 0, t);
+  else if (t) { const v = previewGo(p, list[0].url, { show: false, quiet: t }); if (v) v.opener = t.id; t.tabEl.classList.add('pv-ready'); }
   if (pvOnScreen(p)) renderPreview();
 });
 

@@ -57,6 +57,19 @@ if (process.env.DECK_SHOT) {
   const wait = ms => new Promise(r => setTimeout(r, ms));
   app.whenReady().then(async () => {
     await wait(1500);
+    // DECK_STEPS=steps.json: a scripted run instead of opening a project. Each step is { js } (run in the
+    // renderer, result logged), { call, tab } (hit this Deck's hook endpoint as the terminal tab whose id the
+    // JS expression `tab` gives, like Claude's curl would) or { wait } ms. Used by scripts/test-preview.js.
+    if (process.env.DECK_STEPS) {
+      const port = await hookPort;
+      const get = url => new Promise(res => http.get(url, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => res(`${r.statusCode} ${b.trim()}`)); }).on('error', e => res(String(e))));
+      for (const st of JSON.parse(fs.readFileSync(process.env.DECK_STEPS, 'utf8'))) {
+        if (st.wait) await wait(st.wait);
+        if (st.js) console.log('STEP', st.label || '', await win.webContents.executeJavaScript(st.js));
+        if (st.call) { const tid = await win.webContents.executeJavaScript(st.tab || 'activeId'); console.log('CALL', st.call, '->', await get(`http://127.0.0.1:${port}/${HOOK_TOKEN}/${tid}/${st.call}`)); }
+      }
+      return app.quit();
+    }
     const name = JSON.stringify(process.env.DECK_PROJECT || '');
     await win.webContents.executeJavaScript(`(projects.find(p => p.name === ${name}) ? openProject(projects.find(p => p.name === ${name})) : document.querySelector('#projects li').click())`);
     await wait(Number(process.env.DECK_PRE || 9000));
