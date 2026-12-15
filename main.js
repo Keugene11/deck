@@ -158,16 +158,18 @@ if (process.env.DECK_SHOT) {
   app.whenReady().then(async () => {
     await wait(1500);
     // DECK_STEPS=steps.json: a scripted run instead of opening a project. Each step is { js } (run in the
-    // renderer, result logged), { call, tab } (hit this Deck's hook endpoint as the terminal tab whose id the
+    // renderer, result logged), { call, tab, body? } (hit this Deck's hook endpoint as the terminal tab whose id the
     // JS expression `tab` gives, like Claude's curl would) or { wait } ms. Used by scripts/test-preview.js.
     if (process.env.DECK_STEPS) {
       const port = await hookPort;
       const get = url => new Promise(res => http.get(url, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => res(`${r.statusCode} ${b.trim()}`)); }).on('error', e => res(String(e))));
+      // { call, body }: POST the body instead, like a hook that pipes Claude's JSON with curl --data-binary @-.
+      const post = (url, body) => new Promise(res => { const q = http.request(url, { method: 'POST' }, r => { r.resume(); r.on('end', () => res(String(r.statusCode))); }); q.on('error', e => res(String(e))); q.end(JSON.stringify(body)); });
       for (const st of JSON.parse(fs.readFileSync(process.env.DECK_STEPS, 'utf8'))) {
         if (st.wait) await wait(st.wait);
         if (st.detach) { keepSessions = true; await detachHost(); }
         if (st.js) console.log('STEP', st.label || '', await win.webContents.executeJavaScript(st.js));
-        if (st.call) { const tid = await win.webContents.executeJavaScript(st.tab || 'activeId'); console.log('CALL', st.call, '->', await get(`http://127.0.0.1:${port}/${HOOK_TOKEN}/${tid}/${st.call}`)); }
+        if (st.call) { const tid = await win.webContents.executeJavaScript(st.tab || 'activeId'); console.log('CALL', st.call, '->', await (st.body ? post : get)(`http://127.0.0.1:${port}/${HOOK_TOKEN}/${tid}/${st.call}`, st.body)); }
       }
       return app.quit();
     }
@@ -343,6 +345,16 @@ const hookServer = http.createServer(async (req, res) => {
     win.webContents.send('claude:event', id, event);
     return res.writeHead(204).end();
   }
+  // After every tool call Claude Code posts the call (PostToolUse); the absolute paths in it tell which
+  // project folder the session is really working in, which can drift from the one its tab was opened on.
+  if (event === 'tool') {
+    let body = '';
+    req.on('data', c => { if (body.length < 200000) body += c; });
+    req.on('end', () => {
+      try { const paths = toolPaths(JSON.parse(body).tool_input); if (paths.length) win.webContents.send('claude:workdir', id, paths); } catch {}
+    });
+    return res.writeHead(204).end();
+  }
   const text = (code, body) => res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8' }).end(body + '\n');
   try {
     if (event === 'preview') {
@@ -401,6 +413,19 @@ const hookServer = http.createServer(async (req, res) => {
   } catch (err) { return text(500, String(err.message || err)); }
   res.writeHead(404).end();
 });
+
+// Absolute paths inside a tool call's input (file_path, path, a Bash command...), as C:\\-style paths.
+// Git Bash's /c/... form counts too.
+function toolPaths(input) {
+  const out = [];
+  for (const v of Object.values(input || {})) {
+    if (typeof v !== 'string') continue;
+    for (const [p] of v.matchAll(/(?:\b[A-Za-z]:|(?<![\w.~-])\/[A-Za-z](?=\/))[\\/][^\s"'`;&|<>()*?]*/g)) {
+      out.push(p.replace(/^\/([A-Za-z])(?=\/)/, '$1:').replace(/\//g, '\\'));
+    }
+  }
+  return out;
+}
 
 // ---------- preview pane ----------
 
@@ -542,7 +567,10 @@ async function hookSettings(id) {
   const file = path.join(HOOK_DIR, `${process.pid}-${id}.json`);
   fs.mkdirSync(HOOK_DIR, { recursive: true });
   fs.writeFileSync(file, JSON.stringify({
-    hooks: { UserPromptSubmit: hook('prompt'), Stop: hook('stop'), StopFailure: hook('stop'), Notification: hook('notify') },
+    hooks: {
+      UserPromptSubmit: hook('prompt'), Stop: hook('stop'), StopFailure: hook('stop'), Notification: hook('notify'),
+      PostToolUse: [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/tool` }] }],
+    },
   }));
   return file;
 }

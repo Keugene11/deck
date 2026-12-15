@@ -120,6 +120,26 @@ function placeTab(t) {
   tabs.splice(i + 1, 0, t);
 }
 
+// A Claude tab's name: Claude Code's topic, unless Claude has since moved on to another project folder
+// (Claude Code keeps its first topic, so "watcher project" stuck after it went into frontend_god);
+// then the project it's working in now. Hover shows the tab's project, where it's working, and the topic.
+function relabel(tab) {
+  const work = tab.work || null, fresh = tab.topic && tab.topicWork === work;
+  if (tab.kind === 'claude') tab.tabEl.querySelector('.label').textContent = fresh ? tab.topic : work ? work.name : tab.baseLabel;
+  tab.tabEl.title = `${tab.project.name}${work ? ` → ${work.name}` : ''}${tab.title ? ` · ${tab.title}` : ''}`;
+}
+// The project a path is in (the deepest project folder that contains it), or null.
+const normPath = p => String(p || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+function projectOfPath(p) {
+  const f = normPath(p);
+  let best = null;
+  for (const pr of projects) {
+    const root = normPath(pr.path);
+    if ((f === root || f.startsWith(root + '\\')) && (!best || root.length > normPath(best.path).length)) best = pr;
+  }
+  return best;
+}
+
 function labelFor(project, kind) {
   const same = tabs.filter(t => t.project.path === project.path && t.kind === kind).length;
   return project.name + (same ? ` ${same + 1}` : '');
@@ -171,11 +191,14 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   // the project and the full title stay in the hover text. Generic titles ("Claude Code", a shell path) don't.
   term.onTitleChange(raw => {
     const title = String(raw || '').replace(/^[\s\u2800-\u28FF✳✶✻✽✢·*⏺●◐◓◑◒…]+/u, '').trim();
-    tab.tabEl.title = `${project.name}${title ? ` · ${title}` : ''}`;
-    if (tab.kind !== 'claude') return;
-    const generic = !title || /^claude( code)?$/i.test(title) || /[\\/]|\.exe$/i.test(title);
-    tab.topic = generic ? '' : title;
-    tab.tabEl.querySelector('.label').textContent = tab.topic || tab.baseLabel;
+    tab.title = title;
+    if (tab.kind === 'claude') {
+      const generic = !title || /^claude( code)?$/i.test(title) || /[\\/]|\.exe$/i.test(title);
+      const topic = generic ? '' : title;
+      // The spinner re-sends the same title every tick: only a new topic records where Claude was working.
+      if (topic !== tab.topic) { tab.topic = topic; tab.topicWork = tab.work || null; }
+    }
+    relabel(tab);
   });
   el.addEventListener('contextmenu', async e => {
     e.preventDefault();
@@ -412,6 +435,17 @@ window.deck.onClaudeEvent((id, event) => {
   const t = tabs.find(x => x.id === id);
   if (t && !t.exited) setState(t, event === 'prompt' ? 'working' : 'done');
   if (t && event === 'stop') previewMaybeStale(t.project);
+});
+// Where a Claude tab's tool calls land (PostToolUse hook): its own project, or another one it was sent into.
+window.deck.onWorkdir((id, paths) => {
+  const t = tabs.find(x => x.id === id);
+  if (!t || t.kind !== 'claude') return;
+  const hit = paths.map(projectOfPath).find(Boolean);
+  if (!hit) return;
+  const work = hit.path === t.project.path ? null : hit;
+  if (work === (t.work || null)) return;
+  t.work = work;
+  relabel(t);
 });
 window.addEventListener('focus', () => { const t = activeTab(); if (t?.state === 'done') setState(t, 'idle'); });
 window.deck.onExit((id, code) => {
