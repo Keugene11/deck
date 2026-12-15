@@ -1,36 +1,44 @@
 // Your last message stays pinned above a Claude tab's terminal: the UserPromptSubmit hook posts the prompt,
-// the newest one replaces the last, click expands it, and a hook call with no body (a session started by an
-// older Deck) changes nothing.
+// the newest one replaces the last, click expands it over the terminal, and the terminal never changes size
+// for any of it. A session started by an older Deck (hook without a body) gets its text from the transcript.
 // node scripts/test-pin.js  (throwaway Deck, temp profile, a shell tab posing as a Claude tab)
 const { spawnSync } = require('child_process'), fs = require('fs'), os = require('os'), path = require('path');
-const P = JSON.stringify(process.env.PV_PROJECT || 'random_project');
+const name = process.env.PV_PROJECT || 'random_project', P = JSON.stringify(name);
 const shot = path.join(os.tmpdir(), 'deck-pin.png');
+// A fake ~/.claude/projects with one transcript for this project, written to just before the old-style hook call.
+const cp = path.join(os.tmpdir(), 'deck-pin-claude'), dir = path.join(cp, path.join(os.homedir(), 'projects', name).replace(/[^a-zA-Z0-9]/g, '-'));
+fs.rmSync(cp, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true });
+const tr = path.join(dir, 'abc.jsonl').replace(/\\/g, '/');
 const read = `(() => { const t = tabs.find(x => x.id === window.__T), r = t.pin.getBoundingClientRect(), x = t.el.querySelector('.xterm').getBoundingClientRect();
-  return JSON.stringify({ on: t.pin.classList.contains('on'), open: t.pin.classList.contains('open'), text: t.pin.querySelector('.txt').textContent, h: Math.round(r.height), below: x.top >= r.bottom - 1 }); })()`;
+  return JSON.stringify({ on: t.pin.classList.contains('on'), open: t.pin.classList.contains('open'), text: t.pin.querySelector('.txt').textContent, h: Math.round(r.height), below: x.top >= r.bottom - 1, size: t.term.cols + 'x' + t.term.rows }); })()`;
 const prompt = text => ({ call: 'prompt', tab: 'window.__T', body: { hook_event_name: 'UserPromptSubmit', session_id: 'x', prompt: text } });
 const long = 'lets add this new feature within deck where my most recent message is stuck to the top. '.repeat(6).trim();
+const line = (o) => JSON.stringify({ type: 'user', timestamp: '__NOW__', message: o }) + '\n';
 const steps = [
-  { js: `(async () => { const p = projects.find(x => x.name === ${P}); await newTab(p, 'shell'); window.__T = activeId; tabs.find(x => x.id === activeId).kind = 'claude'; return activeId; })()`, label: 'tab' },
+  { js: `(async () => { const p = projects.find(x => x.name === ${P}); await newTab(p, 'shell'); window.__T = activeId; const t = tabs.find(x => x.id === activeId); t.kind = 'claude'; t.el.classList.add('claude'); safeFit(t); return activeId; })()`, label: 'tab' },
   { wait: 800 },
   { js: read, label: 'A' },
   prompt('first message'), { wait: 300 }, { js: read, label: 'B' },
   prompt(long), { wait: 300 }, { js: read, label: 'C' },
-  { call: 'prompt', tab: 'window.__T' }, { wait: 300 }, { js: read, label: 'D' },
   { js: `tabs.find(x => x.id === window.__T).pin.click(), 0` }, { wait: 300 }, { js: read, label: 'E' },
   { shot },
+  { js: `tabs.find(x => x.id === window.__T).pin.click(), 0` },
+  { write: tr, text: line({ role: 'user', content: [{ type: 'tool_result', content: 'noise' }] }) + line({ role: 'user', content: 'typed in an old session' }) },
+  { call: 'prompt', tab: 'window.__T' }, { wait: 1500 }, { js: read, label: 'F' },
 ];
 const f = path.join(os.tmpdir(), 'deck-pin-steps.json');
 fs.writeFileSync(f, JSON.stringify(steps));
-const r = spawnSync(require('electron'), ['.'], { cwd: path.join(__dirname, '..'), env: { ...process.env, DECK_SHOT: shot, DECK_STEPS: f }, encoding: 'utf8', timeout: 60000 });
+const r = spawnSync(require('electron'), ['.'], { cwd: path.join(__dirname, '..'), env: { ...process.env, DECK_SHOT: shot, DECK_STEPS: f, DECK_CLAUDE_PROJECTS: cp }, encoding: 'utf8', timeout: 90000 });
 const got = {};
 for (const l of (r.stdout || '').split('\n')) { const m = l.match(/^STEP ([A-Z]) (.*)$/); if (m) got[m[1]] = JSON.parse(m[2]); }
 const checks = [
-  ['no pin before the first message', got.A && !got.A.on],
+  ['an empty slot before the first message', got.A && !got.A.on && got.A.below],
   ['the hook\'s prompt is pinned', got.B?.on && got.B.text === 'first message'],
   ['the newest message replaces it, on one line', got.C?.text === long && got.C.h < 40],
   ['the terminal sits below the pin', got.C?.below],
-  ['a hook call without a body keeps the pin', got.D?.text === long],
   ['click expands the whole message', got.E?.open && got.E.h > got.C?.h],
+  ['the terminal never resizes for the pin', got.A?.size && [got.B, got.C, got.E, got.F].every(x => x?.size === got.A.size)],
+  ['an old-style hook call reads the message from the transcript', got.F?.text === 'typed in an old session'],
 ];
 for (const [n, ok] of checks) console.log(ok ? 'ok  ' : 'FAIL', n, ok ? '' : JSON.stringify(got));
 console.log('shot', shot);

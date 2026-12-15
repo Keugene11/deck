@@ -150,14 +150,16 @@ function labelFor(project, kind) {
 async function newTab(project, kind = 'claude', focus = true, server = null, live = null) {
   const id = live ? live.id : `t${nextId++}`;
   const el = document.createElement('div');
-  el.className = 'term';
+  el.className = 'term' + (kind === 'claude' ? ' claude' : '');
   // Your last message to Claude stays pinned above the terminal (filled by the UserPromptSubmit hook), so a
   // long turn never scrolls it out of sight. Click it to read all of it.
   const pin = document.createElement('div');
   pin.className = 'pin';
-  pin.innerHTML = '<span class="who">You</span><span class="txt"></span>';
+  pin.innerHTML = '<span class="who">You</span><span class="txt">Your last message shows here</span>';
   pin.title = 'Your last message. Click to expand';
-  pin.onclick = () => { if (!getSelection().toString()) { pin.classList.toggle('open'); safeFit(tab); } };
+  // Expanding drops it over the terminal: the terminal itself never changes size for the pin (every resize
+  // makes Claude Code redraw, and ConPTY leaves the half-drawn frames behind as stray lines).
+  pin.onclick = () => { if (pin.classList.contains('on') && !getSelection().toString()) pin.classList.toggle('open'); };
   const xt = document.createElement('div');
   xt.className = 'xt';
   el.append(pin, xt);
@@ -453,7 +455,6 @@ function setPin(t, text) {
   t.pin.querySelector('.txt').textContent = text.trim();
   t.pin.classList.add('on');
   t.pin.classList.remove('open');
-  if (t.el.classList.contains('active')) safeFit(t);
 }
 window.deck.onPrompt((id, text) => {
   const t = tabs.find(x => x.id === id);

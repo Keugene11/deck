@@ -168,6 +168,7 @@ if (process.env.DECK_SHOT) {
       for (const st of JSON.parse(fs.readFileSync(process.env.DECK_STEPS, 'utf8'))) {
         if (st.wait) await wait(st.wait);
         if (st.detach) { keepSessions = true; await detachHost(); }
+        if (st.write) fs.appendFileSync(st.write, st.text.replaceAll('__NOW__', new Date().toISOString()));
         if (st.shot) for (let i = 0; i < 5; i++) { try { fs.writeFileSync(st.shot, (await win.webContents.capturePage()).toPNG()); break; } catch { await wait(800); } }
         if (st.js) console.log('STEP', st.label || '', await win.webContents.executeJavaScript(st.js));
         if (st.call) { const tid = await win.webContents.executeJavaScript(st.tab || 'activeId'); console.log('CALL', st.call, '->', await (st.body ? post : get)(`http://127.0.0.1:${port}/${HOOK_TOKEN}/${tid}/${st.call}`, st.body)); }
@@ -197,7 +198,7 @@ if (process.env.DECK_SHOT) {
       await wait(400);
       await win.webContents.executeJavaScript(`window.deck.write(activeId, String.fromCharCode(13))`);
       await wait(Number(process.env.DECK_WAIT || 15000));
-      console.log('DECK_EVENTS', await win.webContents.executeJavaScript(`JSON.stringify({ events: window.__ev, tab: document.querySelector('.tab').className })`));
+      console.log('DECK_EVENTS', await win.webContents.executeJavaScript(`JSON.stringify({ events: window.__ev, tab: document.querySelector('.tab').className, pin: activeTab()?.pin?.textContent })`));
     }
     if (process.env.DECK_JS) {
       console.log('DECK_JS', await win.webContents.executeJavaScript(process.env.DECK_JS));
@@ -353,7 +354,10 @@ const hookServer = http.createServer(async (req, res) => {
     let body = '';
     req.on('data', c => { if (body.length < 200000) body += c; });
     req.on('end', () => {
-      try { const p = JSON.parse(body).prompt; if (typeof p === 'string' && p.trim()) win.webContents.send('claude:prompt', id, p); } catch {}
+      let p = null;
+      try { p = JSON.parse(body).prompt; } catch {}
+      if (typeof p === 'string' && p.trim()) return win.webContents.send('claude:prompt', id, p);
+      promptFromTranscript(id, Date.now()).then(t => { if (t && win) win.webContents.send('claude:prompt', id, t); });
     });
     return res.writeHead(204).end();
   }
@@ -573,6 +577,47 @@ const hookPort = new Promise(res => {
   hookServer.listen(hookSaved.port || 0, '127.0.0.1', done);
 });
 
+// A session started by an older Deck sends the prompt hook without the prompt. Its text is in Claude Code's
+// transcript (~/.claude/projects/<folder>/<session>.jsonl): the file in the tab's folder that gets a new typed
+// message right now. Once found, the tab keeps that file.
+const tabTranscript = new Map();   // tab id -> transcript path
+const CLAUDE_PROJECTS = process.env.DECK_CLAUDE_PROJECTS || path.join(os.homedir(), '.claude', 'projects');
+function lastTyped(file, since) {
+  let text;
+  try {
+    const fd = fs.openSync(file, 'r'), size = fs.fstatSync(fd).size, len = Math.min(size, 400000), buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len); fs.closeSync(fd);
+    text = buf.toString('utf8');
+  } catch { return null; }
+  for (const line of text.split('\n').reverse()) {
+    if (!line.includes('"type":"user"')) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e.type !== 'user' || e.isMeta || e.isSidechain || Date.parse(e.timestamp) < since) continue;
+    const c = e.message?.content;
+    const t = typeof c === 'string' ? c : Array.isArray(c) && !c.some(x => x.type === 'tool_result') ? c.filter(x => x.type === 'text').map(x => x.text).join('\n') : '';
+    if (t.trim() && !/^\s*<(command-|local-command|system-reminder|bash-)/.test(t)) return t;
+  }
+  return null;
+}
+async function promptFromTranscript(id, at) {
+  const folder = String(tabProject.get(id) || '').replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
+  let dir;
+  try { dir = fs.readdirSync(CLAUDE_PROJECTS).find(d => d.toLowerCase() === folder); } catch {}
+  const known = tabTranscript.get(id);
+  if (!dir && !known) return null;
+  const claimed = new Set([...tabTranscript].filter(([k]) => k !== id).map(([, v]) => v));
+  for (let i = 0; i < 12; i++) {   // the hook runs before Claude Code writes the message: give it a few seconds
+    await new Promise(r => setTimeout(r, 400));
+    if (known) { const t = lastTyped(known, at - 3000); if (t) return t; continue; }
+    let files = [];
+    try { files = fs.readdirSync(path.join(CLAUDE_PROJECTS, dir)).filter(f => f.endsWith('.jsonl')).map(f => path.join(CLAUDE_PROJECTS, dir, f)); } catch {}
+    const fresh = files.filter(f => !claimed.has(f)).map(f => { try { return [f, fs.statSync(f).mtimeMs]; } catch { return [f, 0]; } })
+      .filter(([, m]) => m >= at - 3000).sort((a, b) => b[1] - a[1]);
+    for (const [f] of fresh) { const t = lastTyped(f, at - 3000); if (t) { tabTranscript.set(id, f); return t; } }
+  }
+  return null;
+}
+
 async function hookSettings(id) {
   const port = await hookPort;
   const hook = event => [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/${event}` }] }];
@@ -639,7 +684,7 @@ ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind, cmd, project
 // Terminals still running in the host from before a restart; the renderer turns them back into tabs.
 ipcMain.handle('pty:list', async () => {
   const items = await hostList();
-  for (const it of items) { if (!it.exited) terms.add(it.id); if (it.meta?.project) tabProject.set(it.id, it.meta.project); }
+  for (const it of items) { if (!it.exited) terms.add(it.id); if (it.meta?.project || it.meta?.path) tabProject.set(it.id, it.meta.project || it.meta.path); }
   return items;
 });
 ipcMain.on('pty:attach', (_e, id) => hostSend({ t: 'attach', id }));

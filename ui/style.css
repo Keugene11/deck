@@ -91,17 +91,20 @@ body.side-hidden #sidebar { display: none; }
 
 #work { flex: 1; display: flex; min-height: 0; }
 #terminals { flex: 1; position: relative; background: var(--bg); min-width: 0; }
-.term { position: absolute; inset: 0; padding: 6px 0 0 10px; display: none; flex-direction: column; }
-.term.active { display: flex; }
-.term .xt { flex: 1; min-height: 0; position: relative; }
-/* Your last message, pinned above the transcript */
-.pin { display: none; flex: none; gap: 8px; align-items: baseline; margin: -6px 0 6px -10px; padding: 5px 12px;
-  background: #252526; border-bottom: 1px solid var(--border); border-left: 2px solid var(--accent);
-  cursor: pointer; font: 12.5px "Segoe UI", system-ui, sans-serif; color: var(--fg); }
-.pin.on { display: flex; }
-.pin:hover { background: var(--hover); }
+.term { position: absolute; inset: 0; padding: 6px 0 0 10px; display: none; }
+.term.active { display: block; }
+.term .xt { position: absolute; inset: 6px 0 0 10px; }
+/* Your last message, pinned above a Claude tab's transcript, in a fixed slot so the terminal never resizes for it */
+.term.claude .xt { top: 34px; }
+.pin { display: none; position: absolute; top: 0; left: 0; right: 0; z-index: 5; gap: 8px; align-items: baseline;
+  height: 28px; padding: 6px 12px; overflow: hidden; background: #252526; border-bottom: 1px solid var(--border);
+  border-left: 2px solid var(--border); font: 12.5px "Segoe UI", system-ui, sans-serif; color: var(--fg-dim); }
+.term.claude .pin { display: flex; }
+.pin.on { color: var(--fg); border-left-color: var(--accent); cursor: pointer; }
+.pin.on:hover { background: var(--hover); }
 .pin .who { flex: none; color: var(--fg-dim); font-size: 11px; font-weight: 600; }
 .pin .txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pin.open { height: auto; box-shadow: 0 6px 16px rgba(0,0,0,0.5); }
 .pin.open .txt { white-space: pre-wrap; overflow: auto; max-height: 40vh; user-select: text; cursor: text; }
 .xterm-viewport { background: var(--bg) !important; }
 
