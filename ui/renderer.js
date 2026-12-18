@@ -120,12 +120,13 @@ function placeTab(t) {
   tabs.splice(i + 1, 0, t);
 }
 
-// A Claude tab's name: Claude Code's topic, unless Claude has since moved on to another project folder
-// (Claude Code keeps its first topic, so "watcher project" stuck after it went into frontend_god);
-// then the project it's working in now. Hover shows the tab's project, where it's working, and the topic.
+// A Claude tab's name is the first topic Claude Code gives the session (from your first prompt) and it never
+// changes after that: not when Claude retitles, not when it goes into another project folder (it used to switch
+// to that folder's name, so tabs that saved a frontend_god rule all read "frontend_god"). Hover shows the tab's
+// project, where Claude is working now, and its current title.
 function relabel(tab) {
-  const work = tab.work || null, fresh = tab.topic && tab.topicWork === work;
-  if (tab.kind === 'claude') tab.tabEl.querySelector('.label').textContent = fresh ? tab.topic : work ? work.name : tab.baseLabel;
+  const work = tab.work || null;
+  if (tab.kind === 'claude') tab.tabEl.querySelector('.label').textContent = tab.topic || tab.baseLabel;
   tab.tabEl.title = `${tab.project.name}${work ? ` → ${work.name}` : ''}${tab.title ? ` · ${tab.title}` : ''}`;
 }
 // The project a path is in (the deepest project folder that contains it), or null.
@@ -207,8 +208,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
     if (tab.kind === 'claude') {
       const generic = !title || /^claude( code)?$/i.test(title) || /[\\/]|\.exe$/i.test(title);
       const topic = generic ? '' : title;
-      // The spinner re-sends the same title every tick: only a new topic records where Claude was working.
-      if (topic !== tab.topic) { tab.topic = topic; tab.topicWork = tab.work || null; }
+      if (topic && !tab.topic) tab.topic = topic; // first real topic sticks for the session
     }
     relabel(tab);
   });
