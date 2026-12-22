@@ -10,7 +10,7 @@ const cp = path.join(os.tmpdir(), 'deck-pin-claude'), dir = path.join(cp, path.j
 fs.rmSync(cp, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true });
 const tr = path.join(dir, 'abc.jsonl').replace(/\\/g, '/');
 const read = `(() => { const t = tabs.find(x => x.id === window.__T), r = t.pin.getBoundingClientRect(), x = t.el.querySelector('.xterm').getBoundingClientRect();
-  return JSON.stringify({ on: t.pin.classList.contains('on'), open: t.pin.classList.contains('open'), text: t.pin.querySelector('.txt').textContent, h: Math.round(r.height), below: x.top >= r.bottom - 1, size: t.term.cols + 'x' + t.term.rows }); })()`;
+  return JSON.stringify({ on: t.pin.classList.contains('on'), open: t.pin.classList.contains('open'), text: t.pin.querySelector('.txt').textContent, font: getComputedStyle(t.pin).fontSize === t.term.options.fontSize + 'px' && getComputedStyle(t.pin).fontFamily === t.term.options.fontFamily, h: Math.round(r.height), below: x.top >= r.bottom - 1, size: t.term.cols + 'x' + t.term.rows }); })()`;
 const prompt = text => ({ call: 'prompt', tab: 'window.__T', body: { hook_event_name: 'UserPromptSubmit', session_id: 'x', prompt: text } });
 const long = 'lets add this new feature within deck where my most recent message is stuck to the top. '.repeat(6).trim();
 const line = (o) => JSON.stringify({ type: 'user', timestamp: '__NOW__', message: o }) + '\n';
@@ -21,10 +21,13 @@ const steps = [
   prompt('first message'), { wait: 300 }, { js: read, label: 'B' },
   prompt(long), { wait: 300 }, { js: read, label: 'C' },
   prompt('<task-notification>\n<task-id>b1</task-id>'), { wait: 300 }, { js: read, label: 'G' },
+  prompt('Another Claude session sent a message:\n<cross-session-message from="uds:x" from-name="Other">\nhi'), { wait: 300 }, { js: read, label: 'H' },
+  prompt('[Cross-session idle notice] "uds:x" is idle now'), { wait: 300 }, { js: read, label: 'I' },
+  prompt('This session is being continued from a previous conversation that ran out of context.'), { wait: 300 }, { js: read, label: 'J' },
   { js: `tabs.find(x => x.id === window.__T).pin.click(), 0` }, { wait: 300 }, { js: read, label: 'E' },
   { shot },
   { js: `tabs.find(x => x.id === window.__T).pin.click(), 0` },
-  { write: tr, text: line({ role: 'user', content: [{ type: 'tool_result', content: 'noise' }] }) + line({ role: 'user', content: 'typed in an old session' }) },
+  { write: tr, text: line({ role: 'user', content: [{ type: 'tool_result', content: 'noise' }] }) + line({ role: 'user', content: 'typed in an old session' }) + JSON.stringify({ type: 'user', timestamp: '__NOW__', origin: { kind: 'peer' }, message: { role: 'user', content: 'from another session' } }) + '\n' },
   { call: 'prompt', tab: 'window.__T' }, { wait: 1500 }, { js: read, label: 'F' },
 ];
 const f = path.join(os.tmpdir(), 'deck-pin-steps.json');
@@ -38,6 +41,8 @@ const checks = [
   ['the newest message replaces it, on one line', got.C?.text === long && got.C.h < 40],
   ['the terminal sits below the pin', got.C?.below],
   ['background task notices are not pinned', got.G?.text === long],
+  ['messages from other Claude sessions and compaction summaries are not pinned', [got.H, got.I, got.J].every(x => x?.text === long)],
+  ['the pin uses the terminal\'s font and size', got.B?.font],
   ['click expands the whole message', got.E?.open && got.E.h > got.C?.h],
   ['the terminal never resizes for the pin', got.A?.size && [got.B, got.C, got.E, got.F].every(x => x?.size === got.A.size)],
   ['an old-style hook call reads the message from the transcript', got.F?.text === 'typed in an old session'],

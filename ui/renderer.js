@@ -20,6 +20,8 @@ let lastWinResize = 0;     // last window 'resize' event; PTY resizes wait until
 let tabs = [];            // { id, project, kind, term, fit, el, tabEl, exited }
 let activeId = null;
 let fontSize = store.get('fontSize', 14);
+const cssFontSize = () => document.documentElement.style.setProperty('--term-size', fontSize + 'px');   // the pinned message follows it
+cssFontSize();
 const lastUsed = store.get('lastUsed', {});   // project path -> timestamp
 let nextId = 1;
 const START_TABS = 3;
@@ -156,7 +158,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   // long turn never scrolls it out of sight. Click it to read all of it.
   const pin = document.createElement('div');
   pin.className = 'pin';
-  pin.innerHTML = '<span class="who">You</span><span class="txt">Your last message shows here</span>';
+  pin.innerHTML = '<span class="who">❯</span><span class="txt">Your last message shows here</span>';
   pin.title = 'Your last message. Click to expand';
   // Expanding drops it over the terminal: the terminal itself never changes size for the pin (every resize
   // makes Claude Code redraw, and ConPTY leaves the half-drawn frames behind as stray lines).
@@ -237,7 +239,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
     term.resize(Number(was[1]), Number(was[2]));
     setTimeout(() => { if (tab.replaying) { tab.replaying = false; safeFit(tab); } }, 4000);
   }
-  if (live && pins[id]) setPin(tab, pins[id]);   // a session that survived a Deck restart keeps its pin
+  if (live && pins[id] && !notTyped(pins[id])) setPin(tab, pins[id]);   // a session that survived a Deck restart keeps its pin
   tab.baseLabel = tabEl.querySelector('.label').textContent;
   placeTab(tab);
   // Fit the view on every size change (coalesced to one per frame) so the text never sits at a stale width;
@@ -449,6 +451,7 @@ function cycle(dir) {
 function setFontSize(n) {
   fontSize = Math.max(8, Math.min(24, n));
   store.set('fontSize', fontSize);
+  cssFontSize();
   for (const t of tabs) { if (t.kind === 'file') t.applyFont(); else { t.term.options.fontSize = fontSize; safeFit(t); } }
 }
 

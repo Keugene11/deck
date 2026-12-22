@@ -7,6 +7,7 @@ const { execFile, spawn } = require('child_process');
 const net = require('net');
 const http = require('http');
 const crypto = require('crypto');
+const { notTyped } = require('./ui/nottyped.js');
 
 const PROJECTS = path.join(os.homedir(), 'projects');
 const CLAUDE = [path.join(os.homedir(), '.local', 'bin', 'claude.exe')].find(fs.existsSync) || 'claude';
@@ -46,9 +47,18 @@ function hostScript() {
     fs.cpSync(ptyPkg, path.join(dir, 'node_modules', '@lydell'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'ready'), ver);
   }
-  // Older host versions: removed once no host runs from them (a running one keeps its files locked).
-  for (const old of fs.readdirSync(path.dirname(dir))) if (old !== hash) try { fs.rmSync(path.join(path.dirname(dir), old), { recursive: true }); } catch {}
+  // Older host versions: removed once no host runs from them. Windows won't open a loaded .node file for writing, so
+  // that is checked first: deleting straight away took every file but the locked ones, and left a gutted folder no
+  // host could start from again. Test runs clean nothing: the real Deck may be running from another version.
+  if (!process.env.DECK_SHOT) for (const old of fs.readdirSync(path.dirname(dir))) if (old !== hash) removeHost(path.join(path.dirname(dir), old));
   return path.join(dir, 'ptyhost.js');
+}
+
+function removeHost(dir) {
+  try {
+    for (const f of fs.readdirSync(dir, { recursive: true })) if (f.endsWith('.node')) fs.closeSync(fs.openSync(path.join(dir, f), 'r+'));
+    fs.rmSync(dir, { recursive: true });
+  } catch {}
 }
 
 function launchHost() {
@@ -608,8 +618,6 @@ if (!process.env.DECK_SHOT) { listenLegacy(); setInterval(listenLegacy, 15000).u
 // A session started by an older Deck sends the prompt hook without the prompt. Its text is in Claude Code's
 // transcript (~/.claude/projects/<folder>/<session>.jsonl): the file in the tab's folder that gets a new typed
 // message right now. Once found, the tab keeps that file.
-// Claude Code also submits things you didn't type (background task notices, slash-command wrappers).
-const notTyped = t => /^\s*<(task-notification|system-reminder|command-|local-command|bash-)/.test(t);
 const tabTranscript = new Map();   // tab id -> transcript path
 const CLAUDE_PROJECTS = process.env.DECK_CLAUDE_PROJECTS || path.join(os.homedir(), '.claude', 'projects');
 function lastTyped(file, since) {
@@ -622,7 +630,7 @@ function lastTyped(file, since) {
   for (const line of text.split('\n').reverse()) {
     if (!line.includes('"type":"user"')) continue;
     let e; try { e = JSON.parse(line); } catch { continue; }
-    if (e.type !== 'user' || e.isMeta || e.isSidechain || Date.parse(e.timestamp) < since) continue;
+    if (e.type !== 'user' || e.isMeta || e.isSidechain || (e.origin?.kind && e.origin.kind !== 'human') || Date.parse(e.timestamp) < since) continue;
     const c = e.message?.content;
     const t = typeof c === 'string' ? c : Array.isArray(c) && !c.some(x => x.type === 'tool_result') ? c.filter(x => x.type === 'text').map(x => x.text).join('\n') : '';
     if (t.trim() && !notTyped(t)) return t;

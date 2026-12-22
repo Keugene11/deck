@@ -95,14 +95,18 @@ body.side-hidden #sidebar { display: none; }
 .term.active { display: block; }
 .term .xt { position: absolute; inset: 6px 0 0 10px; }
 /* Your last message, pinned above a Claude tab's transcript, in a fixed slot so the terminal never resizes for it */
-.term.claude .xt { top: 34px; }
+/* It reads as part of the terminal: same font and size (--term-size follows Ctrl+= / Ctrl+-), and the grey band
+   Claude Code puts behind your messages. */
+.term { --pin-h: calc(var(--term-size, 14px) * 1.4 + 16px); }
+.term.claude .xt { top: calc(var(--pin-h) + 6px); }
 .pin { display: none; position: absolute; top: 0; left: 0; right: 0; z-index: 5; gap: 8px; align-items: baseline;
-  height: 28px; padding: 6px 12px; overflow: hidden; background: #252526; border-bottom: 1px solid var(--border);
-  border-left: 2px solid var(--border); font: 12.5px "Segoe UI", system-ui, sans-serif; color: var(--fg-dim); }
+  height: var(--pin-h); padding: 8px 12px 8px 7px; overflow: hidden; background: #252526;
+  border-left: 3px solid var(--border); color: var(--fg-dim);
+  font: var(--term-size, 14px)/1.4 "Cascadia Mono", Consolas, "Courier New", monospace; }
 .term.claude .pin { display: flex; }
-.pin.on { color: var(--fg); border-left-color: var(--accent); cursor: pointer; }
-.pin.on:hover { background: var(--hover); }
-.pin .who { flex: none; color: var(--fg-dim); font-size: 11px; font-weight: 600; }
+.pin.on { color: #fff; background: #373737; border-left-color: var(--accent); font-weight: 600; cursor: pointer; }
+.pin.on:hover { background: #404040; }
+.pin .who { flex: none; color: var(--fg-dim); }
 .pin .txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pin.open { height: auto; box-shadow: 0 6px 16px rgba(0,0,0,0.5); }
 .pin.open .txt { white-space: pre-wrap; overflow: auto; max-height: 40vh; user-select: text; cursor: text; }
