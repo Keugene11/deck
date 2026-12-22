@@ -528,9 +528,9 @@ function terminalKey(e, term) {
   if (e.ctrlKey && !e.shiftKey && e.key === 'c' && term.hasSelection()) {
     window.deck.writeClipboard(term.getSelection()); term.clearSelection(); return false;
   }
-  if (e.ctrlKey && !e.shiftKey && e.key === 'v') {
-    window.deck.readClipboard().then(text => text && term.paste(text)); return false;
-  }
+  // Ctrl+V: only keep xterm from sending ^V. The browser's own paste follows this keydown and xterm's paste
+  // listener sends it; pasting here as well put everything in twice (dictation tools press Ctrl+V too).
+  if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'v') return false;
   return !appKey(e);
 }
 
