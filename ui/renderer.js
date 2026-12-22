@@ -122,13 +122,11 @@ function placeTab(t) {
   tabs.splice(i + 1, 0, t);
 }
 
-// A Claude tab's name is the first topic Claude Code gives the session (from your first prompt) and it never
-// changes after that: not when Claude retitles, not when it goes into another project folder (it used to switch
-// to that folder's name, so tabs that saved a frontend_god rule all read "frontend_god"). Hover shows the tab's
-// project, where Claude is working now, and its current title.
+// A Claude tab's name is just the project it's working in: the one it was opened on, until most of its recent
+// tool calls land in another project folder (see onWorkdir). Hover shows both, and Claude Code's topic.
 function relabel(tab) {
   const work = tab.work || null;
-  if (tab.kind === 'claude') tab.tabEl.querySelector('.label').textContent = tab.topic || tab.baseLabel;
+  if (tab.kind === 'claude') tab.tabEl.querySelector('.label').textContent = (work || tab.project).name;
   tab.tabEl.title = `${tab.project.name}${work ? ` → ${work.name}` : ''}${tab.title ? ` · ${tab.title}` : ''}`;
 }
 // The project a path is in (the deepest project folder that contains it), or null.
@@ -202,16 +200,10 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   };
   term.onResize(() => { clearTimeout(ptyTimer); ptyTimer = setTimeout(sendPty, 150); });
   // Claude Code titles its terminal with what it's working on ("✳ Fix preview tab switching"), with a spinner
-  // glyph in front while busy. That becomes the tab's name, so you can tell sessions apart at a glance;
-  // the project and the full title stay in the hover text. Generic titles ("Claude Code", a shell path) don't.
+  // glyph in front while busy. That goes in the tab's hover text.
   term.onTitleChange(raw => {
     const title = String(raw || '').replace(/^[\s\u2800-\u28FF✳✶✻✽✢·*⏺●◐◓◑◒…]+/u, '').trim();
     tab.title = title;
-    if (tab.kind === 'claude') {
-      const generic = !title || /^claude( code)?$/i.test(title) || /[\\/]|\.exe$/i.test(title);
-      const topic = generic ? '' : title;
-      if (topic && !tab.topic) tab.topic = topic; // first real topic sticks for the session
-    }
     relabel(tab);
   });
   el.addEventListener('contextmenu', async e => {
@@ -240,7 +232,10 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
     setTimeout(() => { if (tab.replaying) { tab.replaying = false; safeFit(tab); } }, 4000);
   }
   if (live && pins[id] && !notTyped(pins[id])) setPin(tab, pins[id]);   // a session that survived a Deck restart keeps its pin
-  tab.baseLabel = tabEl.querySelector('.label').textContent;
+  // Tab ids are reused, so only a session that survived a restart gets its saved project back.
+  if (live && works[id]) tab.work = projects.find(p => p.path === works[id]) || null;
+  else if (works[id]) { delete works[id]; store.set('works', works); }
+  if (kind === 'claude') relabel(tab);
   placeTab(tab);
   // Fit the view on every size change (coalesced to one per frame) so the text never sits at a stale width;
   // the PTY resize is debounced separately above. A settle fit 150ms later catches fullscreen/maximize
@@ -491,15 +486,22 @@ window.deck.onPrompt((id, text) => {
   pins[id] = text.slice(0, 20000);
   store.set('pins', pins);
 });
-// Where a Claude tab's tool calls land (PostToolUse hook): its own project, or another one it was sent into.
+// Where a Claude tab's tool calls land (PostToolUse hook). Each call is a vote for the project it touched; the
+// tab takes another project's name once that one leads the last 12 votes, so a quick look elsewhere (saving a
+// rule in frontend_god) doesn't rename it.
+const works = store.get('works', {});   // tab id -> project path, for tabs that reattach after an update restart
 window.deck.onWorkdir((id, paths) => {
   const t = tabs.find(x => x.id === id);
   if (!t || t.kind !== 'claude') return;
   const hit = paths.map(projectOfPath).find(Boolean);
   if (!hit) return;
-  const work = hit.path === t.project.path ? null : hit;
-  if (work === (t.work || null)) return;
-  t.work = work;
+  t.votes = [...(t.votes || []), hit.path].slice(-12);
+  const count = p => t.votes.filter(v => v === p).length;
+  const now = (t.work || t.project).path;
+  if (hit.path === now || count(hit.path) < 2 || count(hit.path) <= count(now)) return;
+  t.work = hit.path === t.project.path ? null : hit;
+  if (t.work) works[id] = t.work.path; else delete works[id];
+  store.set('works', works);
   relabel(t);
 });
 window.addEventListener('focus', () => { const t = activeTab(); if (t?.state === 'done') setState(t, 'idle'); });

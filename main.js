@@ -448,7 +448,7 @@ function toolPaths(input) {
   const out = [];
   for (const v of Object.values(input || {})) {
     if (typeof v !== 'string') continue;
-    for (const [p] of v.matchAll(/(?:\b[A-Za-z]:|(?<![\w.~-])\/[A-Za-z](?=\/))[\\/][^\s"'`;&|<>()*?]*/g)) {
+    for (const [p] of v.replace(/(?<![\w.~\/\\-])(?:~|\$HOME|\$\{HOME\})(?=[\\/])/g, () => os.homedir()).matchAll(/(?:\b[A-Za-z]:|(?<![\w.~-])\/[A-Za-z](?=\/))[\\/][^\s"'`;&|<>()*?]*/g)) {
       out.push(p.replace(/^\/([A-Za-z])(?=\/)/, '$1:').replace(/\//g, '\\'));
     }
   }
