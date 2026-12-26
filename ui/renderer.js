@@ -470,7 +470,12 @@ function setState(t, state) {
 }
 window.deck.onClaudeEvent((id, event) => {
   const t = tabs.find(x => x.id === id);
-  if (t && !t.exited) setState(t, event === 'prompt' ? 'working' : 'done');
+  if (t && !t.exited) {
+    // About a minute after finishing, Claude Code also notifies that it's waiting for you. That's no news: it
+    // brought the check mark back on tabs you had already looked at. Mid-turn notifications (a question, a permission) count.
+    if (event !== 'notify' || t.midTurn) setState(t, event === 'prompt' ? 'working' : 'done');
+    if (event !== 'notify') t.midTurn = event === 'prompt';
+  }
   if (t && event === 'stop') previewMaybeStale(t.project);
 });
 const pins = store.get('pins', {});   // tab id -> last prompt, for tabs that reattach after an update restart
