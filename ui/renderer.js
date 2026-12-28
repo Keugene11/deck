@@ -153,11 +153,12 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   const el = document.createElement('div');
   el.className = 'term' + (kind === 'claude' ? ' claude' : '');
   // Your last message to Claude stays pinned above the terminal (filled by the UserPromptSubmit hook), so a
-  // long turn never scrolls it out of sight. Click it to read all of it.
+  // long turn never scrolls it out of sight. Scrolled up, it's the message the part you're reading answers
+  // (see syncPin). Click it to read all of it.
   const pin = document.createElement('div');
   pin.className = 'pin';
   pin.innerHTML = '<span class="who">❯</span><span class="txt">Your last message shows here</span>';
-  pin.title = 'Your last message. Click to expand';
+  pin.title = 'Your message for this part of the conversation. Click to expand';
   // Expanding drops it over the terminal: the terminal itself never changes size for the pin (every resize
   // makes Claude Code redraw, and ConPTY leaves the half-drawn frames behind as stray lines).
   pin.onclick = () => { if (pin.classList.contains('on') && !getSelection().toString()) pin.classList.toggle('open'); };
@@ -236,6 +237,9 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   if (live && works[id]) tab.work = projects.find(p => p.path === works[id]) || null;
   else if (works[id]) { delete works[id]; store.set('works', works); }
   if (kind === 'claude') relabel(tab);
+  // The pin follows every scroll, and every redraw (Claude Code reprinting the conversation under you).
+  term.onScroll(() => syncPin(tab));
+  term.onRender(() => syncPin(tab));
   placeTab(tab);
   // Fit the view on every size change (coalesced to one per frame) so the text never sits at a stale width;
   // the PTY resize is debounced separately above. A settle fit 150ms later catches fullscreen/maximize
@@ -480,9 +484,52 @@ window.deck.onClaudeEvent((id, event) => {
 });
 const pins = store.get('pins', {});   // tab id -> last prompt, for tabs that reattach after an update restart
 function setPin(t, text) {
-  t.pin.querySelector('.txt').textContent = text.trim();
+  t.lastPrompt = text.replace(/<\/?pasted_content\b[^>]*>\n?/g, '').trim();   // Claude Code wraps what you paste in tags
+  syncPin(t);
+}
+function showPin(t, text) {
+  if (t.pinText === text) return;
+  t.pinText = text;
+  t.pin.querySelector('.txt').textContent = text;
   t.pin.classList.add('on');
   t.pin.classList.remove('open');
+}
+// At the bottom the pin is your last message. Scrolled up, it's the one the top line on screen belongs to: the
+// nearest message at or above it, or the first message when you're above them all.
+// Read from the terminal's own lines each time, since Claude Code reprints everything on a resize.
+function syncPin(t) {
+  if (t.kind !== 'claude') return;
+  const buf = t.term.buffer.active;
+  let text = null;
+  if (buf.viewportY < buf.baseY) {
+    for (let y = buf.viewportY; y >= 0 && !text; y--) text = messageAt(t.term, y);
+    for (let y = buf.viewportY + 1; y < buf.length && !text; y++) text = messageAt(t.term, y);
+  }
+  text = text || t.lastPrompt;
+  if (text) showPin(t, text);
+}
+// Claude Code draws your messages as a band of background colour across the whole row, "❯ " in front and the
+// following rows indented by two (its input box has the ❯ but no band). The message starting on row y, or null.
+function messageAt(term, y) {
+  const buf = term.buffer.active, cols = term.cols;
+  const band = l => {
+    const a = l?.getCell(0), b = l?.getCell(cols - 1);
+    return a && b && !a.isBgDefault() && a.getBgColor() === b.getBgColor() ? a.getBgColorMode() + ':' + a.getBgColor() : '';
+  };
+  const first = buf.getLine(y);
+  if (first?.getCell(0)?.getChars() !== '❯') return null;
+  const colour = band(first);
+  if (!colour) return null;
+  const rows = [first.translateToString(true).trimEnd()];
+  for (let l; (l = buf.getLine(y + rows.length)) && band(l) === colour && l.getCell(0).getChars() !== '❯';) rows.push(l.translateToString(true).trimEnd());
+  // A row that had room for the next row's first word ended in a line break of yours; otherwise it only wrapped.
+  let text = rows[0].slice(2);
+  for (let i = 1; i < rows.length; i++) {
+    const next = rows[i].slice(2), word = next.split(' ')[0];
+    text += (!next || !rows[i - 1].trim() || rows[i - 1].length + 1 + word.length <= cols - 2 ? '\n' : ' ') + next;
+  }
+  text = text.trim();
+  return text && !notTyped(text) ? text : null;
 }
 window.deck.onPrompt((id, text) => {
   const t = tabs.find(x => x.id === id);
