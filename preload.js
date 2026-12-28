@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld('deck', {
   onData: fn => ipcRenderer.on('pty:data', (_e, id, data) => fn(id, data)),
   onClaudeEvent: fn => ipcRenderer.on('claude:event', (_e, id, event) => fn(id, event)),
   onPrompt: fn => ipcRenderer.on('claude:prompt', (_e, id, text) => fn(id, text)),
+  history: (folder, pin) => ipcRenderer.invoke('claude:history', folder, pin),
   onWorkdir: fn => ipcRenderer.on('claude:workdir', (_e, id, paths) => fn(id, paths)),
   onExit: fn => ipcRenderer.on('pty:exit', (_e, id, code) => fn(id, code)),
   listFiles: root => ipcRenderer.invoke('files:list', root),

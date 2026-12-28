@@ -238,6 +238,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   if (live && works[id]) tab.work = projects.find(p => p.path === works[id]) || null;
   else if (works[id]) { delete works[id]; store.set('works', works); }
   if (kind === 'claude') relabel(tab);
+  if (live && kind === 'claude' && !tab.work && pins[id]) workFromHistory(tab);
   // The pin follows every scroll, and every redraw (Claude Code reprinting the conversation under you).
   term.onScroll(() => syncPin(tab));
   term.onRender(() => syncPin(tab));
@@ -574,7 +575,8 @@ if (!store.get('worksCleaned', false)) {
   store.set('works', works);
   store.set('worksCleaned', true);
 }
-window.deck.onWorkdir((id, paths) => {
+window.deck.onWorkdir(voteWork);
+function voteWork(id, paths) {
   const t = tabs.find(x => x.id === id);
   if (!t || t.kind !== 'claude') return;
   const hit = paths.map(projectOfPath).find(Boolean);
@@ -587,7 +589,13 @@ window.deck.onWorkdir((id, paths) => {
   if (t.work) works[id] = t.work.path; else delete works[id];
   store.set('works', works);
   relabel(t);
-});
+}
+// A tab that came back without a saved project: count its session's past tool calls, as if they'd just happened.
+async function workFromHistory(t) {
+  const past = await window.deck.history(t.project.path, pins[t.id]);
+  if (t.work || t.votes || !tabs.includes(t)) return;   // it has been working meanwhile: that's newer
+  for (const paths of past) voteWork(t.id, paths);
+}
 window.addEventListener('focus', () => { const t = activeTab(); if (t?.state === 'done') setState(t, 'idle'); });
 window.deck.onExit((id, code) => {
   const t = tabs.find(x => x.id === id);

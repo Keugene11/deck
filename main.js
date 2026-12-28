@@ -444,14 +444,32 @@ const hookServer = http.createServer(hookHandler);
 
 // Absolute paths inside a tool call's input (file_path, path, a Bash command...), as C:\\-style paths.
 // Git Bash's /c/... form counts too. Paths into node_modules don't: borrowing another project's installed
-// package (Playwright from alerts, for test screenshots) isn't working in that project.
+// package (Playwright from alerts, for test screenshots) isn't working in that project. A path in a git worktree
+// in the temp folder ($TEMP/godel-lab-live) counts as the repo it was made from.
+const TEMP_DIR = path.resolve(os.tmpdir());
+const worktrees = new Map();   // temp folder -> its repo (kept after the worktree is deleted)
+function repoOfWorktree(p) {
+  const rel = path.relative(TEMP_DIR, p);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  const parts = rel.split('\\');
+  for (let n = Math.min(parts.length, 6); n > 0; n--) {
+    const dir = path.join(TEMP_DIR, ...parts.slice(0, n));
+    if (worktrees.has(dir)) return worktrees.get(dir);
+    try {
+      const m = fs.readFileSync(path.join(dir, '.git'), 'utf8').match(/^gitdir: (.+?)[\\/]\.git[\\/]worktrees[\\/]/);
+      if (m) { const repo = path.resolve(m[1]); worktrees.set(dir, repo); return repo; }
+    } catch {}
+  }
+  return null;
+}
 function toolPaths(input) {
   const out = [];
   for (const v of Object.values(input || {})) {
     if (typeof v !== 'string') continue;
-    for (const [p] of v.replace(/(?<![\w.~\/\\-])(?:~|\$HOME|\$\{HOME\})(?=[\\/])/g, () => os.homedir()).matchAll(/(?:\b[A-Za-z]:|(?<![\w.~-])\/[A-Za-z](?=\/))[\\/][^\s"'`;&|<>()*?]*/g)) {
+    for (const [p] of v.replace(/(?<![\w.~\/\\-])(?:~|\$HOME|\$\{HOME\})(?=[\\/])/g, () => os.homedir()).replace(/(?<![\w.~\/\\-])(?:\$TEMP|\$TMP|\$\{TEMP\}|\$\{TMP\}|\/tmp)(?=[\\/])/g, () => TEMP_DIR).matchAll(/(?:\b[A-Za-z]:|(?<![\w.~-])\/[A-Za-z](?=\/))[\\/][^\s"'`;&|<>()*?]*/g)) {
       if (/[\\/]node_modules(?![\w.-])/i.test(p)) continue;
-      out.push(p.replace(/^\/([A-Za-z])(?=\/)/, '$1:').replace(/\//g, '\\'));
+      const full = p.replace(/^\/([A-Za-z])(?=\/)/, '$1:').replace(/\//g, '\\');
+      out.push(repoOfWorktree(full) || full);
     }
   }
   return out;
@@ -657,6 +675,48 @@ async function promptFromTranscript(id, at) {
   }
   return null;
 }
+
+// What a session has been working on, from its transcript: the paths in each of its latest tool calls. For a tab
+// that comes back after a Deck restart without a saved project name. The transcript is the one in the tab's
+// folder where you typed the tab's pinned message; if several fit equally well, none is picked.
+const scans = new Map();   // transcript path -> { typed, calls }, for the few seconds all tabs are asking
+async function scanTranscript(file) {
+  const typed = [], calls = [];
+  let text = '';
+  try { text = await fs.promises.readFile(file, 'utf8'); } catch {}
+  for (const line of text.split('\n')) {
+    const user = line.includes('"type":"user"'), tool = line.includes('"type":"tool_use"');
+    if (!user && !tool) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    const c = e.message?.content;
+    if (e.type === 'assistant' && Array.isArray(c)) {
+      for (const b of c) if (b.type === 'tool_use') calls.push(b.input);
+    } else if (e.type === 'user' && !e.isMeta && !e.isSidechain && (!e.origin?.kind || e.origin.kind === 'human')) {
+      const t = typeof c === 'string' ? c : Array.isArray(c) && !c.some(x => x.type === 'tool_result') ? c.filter(x => x.type === 'text').map(x => x.text).join('\n') : '';
+      if (t.trim() && !notTyped(t)) typed.push(squash(t));
+    }
+  }
+  return { typed, calls: calls.slice(-200) };
+}
+const squash = t => String(t || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+ipcMain.handle('claude:history', async (_e, folder, pin) => {
+  const want = squash(pin), name = String(folder || '').replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
+  if (!want) return [];
+  try {
+    const dir = path.join(CLAUDE_PROJECTS, fs.readdirSync(CLAUDE_PROJECTS).find(d => d.toLowerCase() === name));
+    const files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')).map(f => path.join(dir, f))
+      .map(f => [f, fs.statSync(f).mtimeMs]).sort((a, b) => b[1] - a[1]).slice(0, 60);
+    const found = [];
+    for (const [f] of files) {
+      if (!scans.has(f)) { scans.set(f, scanTranscript(f)); setTimeout(() => scans.delete(f), 30000).unref(); }
+      const s = await scans.get(f);
+      if (s.typed.includes(want)) found.push(s);
+    }
+    const last = found.filter(s => s.typed[s.typed.length - 1] === want);
+    const hit = last.length === 1 ? last[0] : found.length === 1 ? found[0] : null;
+    return hit ? hit.calls.map(toolPaths).filter(p => p.length) : [];
+  } catch { return []; }
+});
 
 async function hookSettings(id) {
   const port = await hookPort;
