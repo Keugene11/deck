@@ -192,7 +192,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   let ptySize = `${term.cols}x${term.rows}`, ptyTimer;
   // Mid-drag (divider or window edge) the PTY is never told: every size Claude Code hears, it prints at for good.
   const sendPty = () => {
-      if (document.body.classList.contains('resizing') || Date.now() - lastWinResize < 200) { ptyTimer = setTimeout(sendPty, 120); return; }
+      if (tab.replaying || document.body.classList.contains('resizing') || Date.now() - lastWinResize < 200) { ptyTimer = setTimeout(sendPty, 120); return; }
       const cols = term.cols, rows = term.rows, key = `${cols}x${rows}`;
       if (key === ptySize) return;
       ptySize = key;
@@ -223,14 +223,15 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   draggable(tabEl);
 
   const tab = { id, project, kind, term, fit, el, pin, tabEl, exited: false, state: 'idle', server, tail: '' };
-  // A reattached session's replay was drawn for the size its terminal had then: replay it at exactly that size
+  // A reattached session's replay was drawn for the sizes its terminal had then: replay it at exactly those
   // (Claude Code's redraws erase by counting lines, so at another size every old frame piles up), then fit.
+  // See replay().
   const was = live && /^(\d+)x(\d+)$/.exec(live.size || '');
   if (was) {
     tab.replaying = true;
     ptySize = live.size;   // the PTY is already this size: don't echo it back
     term.resize(Number(was[1]), Number(was[2]));
-    setTimeout(() => { if (tab.replaying) { tab.replaying = false; safeFit(tab); } }, 4000);
+    setTimeout(() => { if (tab.replaying && !tab.replayQueue) replayed(tab); }, 4000);   // nothing came
   }
   if (live && pins[id] && !notTyped(pins[id])) setPin(tab, pins[id]);   // a session that survived a Deck restart keeps its pin
   // Tab ids are reused, so only a session that survived a restart gets its saved project back.
@@ -260,8 +261,6 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   if (live) {
     if (kind === 'claude') tab.needsRepaint = true;
     window.deck.attach(id);
-    // Claude Code redraws on a resize; nudging the size makes it repaint the screen the replay ends on.
-    setTimeout(() => { window.deck.resize(id, Math.max(20, term.cols - 1), term.rows); setTimeout(() => window.deck.resize(id, term.cols, term.rows), 150); }, 600);
   } else await window.deck.spawn({ id, cwd: server?.cwd || project.path, project: project.path, cmd: server?.cmd, cols: term.cols, rows: term.rows, kind, meta: { path: project.path, name: project.name, kind, server } });
   saveSession();
   return tab;
@@ -372,16 +371,43 @@ function restart(t) {
   window.deck.spawn({ id: t.id, cwd: t.server?.cwd || t.project.path, project: t.project.path, cmd: t.server?.cmd, cols: t.term.cols, rows: t.term.rows, kind: t.kind, meta: { path: t.project.path, name: t.project.name, kind: t.kind, server: t.server } });
 }
 
-// Wipe the terminal and have Claude Code draw it again: a resize makes it reprint the whole conversation. Cleans
-// up a garbled screen (stacked spinner frames, overlapping lines). Ctrl+Shift+L, and once for every session that
-// comes back after a restart, the first time it's on screen.
+// Write a reattached session's output again, resizing the view wherever the terminal was resized back then (ConPTY
+// announces each new size in its output: ESC [ 8 ; rows ; cols t), so the scrollback comes out as it was. Output
+// that arrives meanwhile waits its turn.
+function replay(t, data) {
+  const parts = data.split(/(?=\x1b\[8;\d+;\d+t)/);
+  if (t.replayQueue) { t.replayQueue.push(...parts); return; }
+  t.replayQueue = parts;
+  const next = () => {
+    if (!t.replayQueue.length) return replayed(t);
+    const part = t.replayQueue.shift(), size = /^\x1b\[8;(\d+);(\d+)t/.exec(part);
+    if (size) t.term.resize(Math.max(2, Number(size[2])), Math.max(1, Number(size[1])));
+    t.term.write(part, next);
+  };
+  next();
+}
+function replayed(t) {
+  t.replaying = false;
+  t.replayQueue = null;
+  if (t.el.classList.contains('active')) safeFit(t);
+  // A changed size makes the program redraw the screen the replay ends on.
+  setTimeout(() => nudge(t), 300);
+}
+function nudge(t) {
+  if (t.exited || !tabs.includes(t)) return;
+  window.deck.resize(t.id, Math.max(20, t.term.cols - 1), t.term.rows);
+  setTimeout(() => window.deck.resize(t.id, t.term.cols, t.term.rows), 200);
+}
+
+// Clear the screen and have Claude Code draw it again. Cleans up a garbled screen (stacked spinner frames,
+// overlapping lines). Ctrl+Shift+L, and once for every session that comes back after a restart, the first time
+// it's on screen. Only the screen: a resize makes it redraw just that, so wiping the scrollback too loses it for good.
 function repaint(t) {
   if (!t?.term || t.exited || t.kind === 'file') return;
+  if (t.replaying) { setTimeout(() => repaint(t), 300); return; }
   safeFit(t);
-  const { cols, rows } = t.term;
-  t.term.reset();
-  window.deck.resize(t.id, Math.max(20, cols - 1), rows);
-  setTimeout(() => window.deck.resize(t.id, t.term.cols, t.term.rows), 200);
+  t.term.write('\x1b[H\x1b[2J');
+  nudge(t);
 }
 
 function safeFit(t) {
@@ -457,7 +483,7 @@ function setFontSize(n) {
 window.deck.onData((id, data) => {
   const t = tabs.find(x => x.id === id);
   if (!t) return;
-  if (t.replaying) { t.term.write(data, () => { t.replaying = false; if (t.el.classList.contains('active')) safeFit(t); }); return; }
+  if (t.replaying) { replay(t, data); return; }
   t.term.write(data);
   if (t.kind !== 'file') sniffUrls(t, data);
 });
