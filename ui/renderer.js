@@ -568,6 +568,12 @@ window.deck.onPrompt((id, text) => {
 // tab takes another project's name once that one leads the last 12 votes, so a quick look elsewhere (saving a
 // rule in frontend_god) doesn't rename it.
 const works = store.get('works', {});   // tab id -> project path, for tabs that reattach after an update restart
+// Once: drop the "alerts" names saved while borrowing its Playwright still counted as working there.
+if (!store.get('worksCleaned', false)) {
+  for (const id of Object.keys(works)) if (/[\\/]alerts$/i.test(works[id])) delete works[id];
+  store.set('works', works);
+  store.set('worksCleaned', true);
+}
 window.deck.onWorkdir((id, paths) => {
   const t = tabs.find(x => x.id === id);
   if (!t || t.kind !== 'claude') return;

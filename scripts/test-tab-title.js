@@ -21,6 +21,8 @@ const steps = [
   ...tool('H', { command: 'ls C:/Windows/Temp' }),
   ...tool('I', { command: 'cd ~/Projects/frontend_god && ls' }),
   ...tool('J', { command: 'cd ~/Projects/frontend_god && ls' }),
+  // Borrowing another project's installed package (Playwright from alerts) isn't working in it.
+  ...['K', 'L', 'M', 'N', 'O', 'P'].flatMap(l => tool(l, { command: `node -e "import('file:///C:/Users/${os.userInfo().username}/Projects/watcher/node_modules/playwright/index.mjs')"; ls ~/Projects/watcher/node_modules` })),
 ];
 const f = path.join(os.tmpdir(), 'deck-title-steps.json');
 fs.writeFileSync(f, JSON.stringify(steps));
@@ -35,6 +37,7 @@ const checks = [
   ['a couple of calls in a third project change nothing', got.F === 'watcher' && got.G === 'watcher'],
   ['paths outside every project change nothing', got.H === 'watcher' && got.I === 'watcher'],
   ['really moving on to it does', got.J === 'frontend_god'],
+  ["using another project's node_modules changes nothing", got.P === 'frontend_god'],
 ];
 for (const [n, ok] of checks) console.log(ok ? 'ok  ' : 'FAIL', n, ok ? '' : JSON.stringify(got));
 process.exit(checks.every(c => c[1]) ? 0 : 1);

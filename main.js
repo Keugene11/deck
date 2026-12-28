@@ -443,12 +443,14 @@ const hookHandler = async (req, res) => {
 const hookServer = http.createServer(hookHandler);
 
 // Absolute paths inside a tool call's input (file_path, path, a Bash command...), as C:\\-style paths.
-// Git Bash's /c/... form counts too.
+// Git Bash's /c/... form counts too. Paths into node_modules don't: borrowing another project's installed
+// package (Playwright from alerts, for test screenshots) isn't working in that project.
 function toolPaths(input) {
   const out = [];
   for (const v of Object.values(input || {})) {
     if (typeof v !== 'string') continue;
     for (const [p] of v.replace(/(?<![\w.~\/\\-])(?:~|\$HOME|\$\{HOME\})(?=[\\/])/g, () => os.homedir()).matchAll(/(?:\b[A-Za-z]:|(?<![\w.~-])\/[A-Za-z](?=\/))[\\/][^\s"'`;&|<>()*?]*/g)) {
+      if (/[\\/]node_modules(?![\w.-])/i.test(p)) continue;
       out.push(p.replace(/^\/([A-Za-z])(?=\/)/, '$1:').replace(/\//g, '\\'));
     }
   }
