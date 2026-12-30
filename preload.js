@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('deck', {
   write: (id, data) => ipcRenderer.send('pty:write', id, data),
   osBuild: ipcRenderer.sendSync('os:build'),
   resize: (id, cols, rows) => ipcRenderer.send('pty:resize', id, cols, rows),
+  title: (id, raw) => ipcRenderer.send('tab:title', id, raw),
   kill: id => ipcRenderer.send('pty:kill', id),
   listLive: () => ipcRenderer.invoke('pty:list'),
   attach: id => ipcRenderer.send('pty:attach', id),

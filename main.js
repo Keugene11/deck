@@ -8,6 +8,7 @@ const net = require('net');
 const http = require('http');
 const crypto = require('crypto');
 const { notTyped } = require('./ui/nottyped.js');
+const { Jobs } = require('./jobs.js');
 
 const PROJECTS = path.join(os.homedir(), 'projects');
 const CLAUDE = [path.join(os.homedir(), '.local', 'bin', 'claude.exe')].find(fs.existsSync) || 'claude';
@@ -96,7 +97,7 @@ function connectHost() {
             pending = pending.slice(i + 1);
             let m; try { m = JSON.parse(line); } catch { continue; }
             if (m.t === 'data') win?.webContents.send('pty:data', m.id, m.data);
-            else if (m.t === 'exit') { terms.delete(m.id); win?.webContents.send('pty:exit', m.id, m.code); }
+            else if (m.t === 'exit') { terms.delete(m.id); jobs.gone(m.id); win?.webContents.send('pty:exit', m.id, m.code); }
             else if (m.t === 'list') { hostWaiters.get(m.rid)?.(m.items); hostWaiters.delete(m.rid); }
           }
         });
@@ -169,7 +170,7 @@ function createWindow() {
 // DECK_SHOT=out.png: open a project (DECK_PROJECT, default the first) in a throwaway
 // profile, optionally type DECK_TYPE into it, screenshot, quit.
 if (process.env.DECK_SHOT) {
-  app.setPath('userData', path.join(os.tmpdir(), 'deck-shot'));
+  app.setPath('userData', path.join(os.tmpdir(), 'deck-shot' + (process.env.DECK_PROFILE ? '-' + process.env.DECK_PROFILE : '')));
   const wait = ms => new Promise(r => setTimeout(r, ms));
   app.whenReady().then(async () => {
     await wait(1500);
@@ -180,9 +181,11 @@ if (process.env.DECK_SHOT) {
       const port = await hookPort;
       const get = url => new Promise(res => http.get(url, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => res(`${r.statusCode} ${b.trim()}`)); }).on('error', e => res(String(e))));
       // { call, body }: POST the body instead, like a hook that pipes Claude's JSON with curl --data-binary @-.
-      const post = (url, body) => new Promise(res => { const q = http.request(url, { method: 'POST' }, r => { r.resume(); r.on('end', () => res(String(r.statusCode))); }); q.on('error', e => res(String(e))); q.end(JSON.stringify(body)); });
+      const post = (url, body) => new Promise(res => { const q = http.request(url, { method: 'POST' }, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => res(`${r.statusCode} ${b.trim()}`.trim())); }); q.on('error', e => res(String(e))); q.end(JSON.stringify(body)); });
       for (const st of JSON.parse(fs.readFileSync(process.env.DECK_STEPS, 'utf8'))) {
         if (st.wait) await wait(st.wait);
+        // { until, match, ms }: ask this endpoint (as Chalk) until the answer matches, instead of a fixed wait.
+        if (st.until) { let a = ''; for (const t = Date.now(); Date.now() - t < (st.ms || 40000); await wait(400)) { a = await get(`http://127.0.0.1:${port}/${HOOK_TOKEN}/chalk/${st.until}`); if (new RegExp(st.match).test(a)) break; } console.log('UNTIL', st.label, a); }
         if (st.detach) { keepSessions = true; await detachHost(); }
         if (st.write) fs.appendFileSync(st.write, st.text.replaceAll('__NOW__', new Date().toISOString()));
         if (st.shot) for (let i = 0; i < 5; i++) { try { fs.writeFileSync(st.shot, (await win.webContents.capturePage()).toPNG()); break; } catch { await wait(800); } }
@@ -355,12 +358,77 @@ const hookSaved = (() => { if (process.env.DECK_SHOT) return {}; try { return JS
 const HOOK_TOKEN = hookSaved.token || crypto.randomBytes(12).toString('hex');
 const HOOK_DIR = path.join(os.tmpdir(), 'deck-hooks');
 const CURL = 'C:/Windows/System32/curl.exe';
+const readBody = req => new Promise(res => {
+  let b = '';
+  req.setEncoding('utf8');
+  req.on('data', c => { if (b.length < 400000) b += c; });
+  req.on('end', () => res(b)); req.on('error', () => res(b));
+});
+
+// ---------- jobs from Chalk ----------
+// Chalk (the desktop assistant) hands coding jobs to Deck: each opens a Claude tab in the background with the job
+// already sent, and Chalk asks how it's going. Same server and token as the hooks (hook.json), with `chalk` as the tab:
+//   POST open {job, path, task, notes?, resume?} | GET jobs?id=a&id=b | POST say {job, text} | POST stop {job} | POST show {job}
+const jobs = new Jobs(path.join(process.env.DECK_SHOT ? os.tmpdir() : app.getPath('userData'), process.env.DECK_SHOT ? `deck-jobs-${process.env.DECK_PIPE || process.pid}.json` : 'jobs.json'));
+const inPage = (fn, ...a) => win.webContents.executeJavaScript(`${fn}(${a.map(x => JSON.stringify(x)).join(', ')})`);
+async function chalkApi(event, u, req, res) {
+  const out = (code, o) => { if (!res.headersSent) res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(o)); };
+  try {
+    if (event === 'jobs') return out(200, { ok: true, jobs: Object.fromEntries(u.searchParams.getAll('id').map(i => [i, jobs.view(i)])) });
+    if (req.method !== 'POST') return out(405, { error: 'POST only' });
+    let b = {}; try { b = JSON.parse(await readBody(req)); } catch {}
+    if (!/^[\w-]{1,64}$/.test(String(b.job))) return out(400, { error: 'job is missing' });
+    const j = jobs.get(b.job);
+    if (event === 'open') {
+      if (j && j.state !== 'closed') return out(200, jobs.view(b.job));   // asked twice: never two tabs for one job
+      const dir = path.resolve(String(b.path || ''));
+      if (!b.task || !b.path || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return out(400, { error: 'path or task is missing' });
+      jobs.add(b.job, { path: dir, task: String(b.task), notes: String(b.notes || ''), resume: /^[\w-]{8,64}$/.test(b.resume || '') ? b.resume : '' });
+      try { jobs.tab(b.job, await inPage('openJob', b.job, dir)); } catch (err) { jobs.drop(b.job); throw err; }
+      return out(200, jobs.view(b.job));
+    }
+    if (!j || j.state === 'closed') return out(410, { error: 'Its tab is closed.' });
+    if (event === 'show') {
+      if (win.isMinimized()) win.restore();
+      win.show(); win.focus();
+      await inPage('activate', j.tab);
+      return out(200, { ok: true });
+    }
+    if (event === 'say') {
+      if (j.state === 'starting' || j.state === 'needs') return out(409, { error: j.state === 'needs' ? 'It is waiting for your answer in its Deck tab.' : 'It is still starting.' });
+      // Pasted, then Enter on its own: as one write, Claude Code takes the Enter for part of the paste.
+      hostSend({ t: 'write', id: j.tab, data: `\x1b[200~${String(b.text || '').replace(/\x1b/g, '')}\x1b[201~` });
+      await new Promise(r => setTimeout(r, 400));
+      hostSend({ t: 'write', id: j.tab, data: '\r' });
+      jobs.set(b.job, 'working');
+      return out(200, jobs.view(b.job));
+    }
+    if (event === 'stop') {
+      if (['working', 'needs'].includes(j.state)) hostSend({ t: 'write', id: j.tab, data: '\x1b' });
+      jobs.set(b.job, 'idle');
+      return out(200, jobs.view(b.job));
+    }
+    out(404, { error: 'unknown' });
+  } catch (err) { out(500, { error: String(err.message || err) }); }
+}
+ipcMain.on('tab:title', (_e, id, raw) => jobs.title(id, raw));
+
 const hookHandler = async (req, res) => {
   const u = new URL(req.url || '/', 'http://x');
   const [, token, id, event] = u.pathname.split('/');
   if (token !== HOOK_TOKEN || !win) return res.writeHead(204).end();
-  if (['stop', 'notify'].includes(event)) {
+  if (id === 'chalk') return chalkApi(event, u, req, res);
+  if (event === 'notify') {
     win.webContents.send('claude:event', id, event);
+    jobs.event(id, event);
+    return res.writeHead(204).end();
+  }
+  // Stop posts Claude's last message, for jobs another app started (see jobs.js). `fail`: the turn died on an API error.
+  if (event === 'stop' || event === 'fail') {
+    win.webContents.send('claude:event', id, 'stop');
+    let p = {};
+    try { p = JSON.parse(await readBody(req)); } catch {}
+    jobs.event(id, event, p);
     return res.writeHead(204).end();
   }
   // UserPromptSubmit posts the prompt itself, so the tab can keep your last message pinned above the
@@ -371,7 +439,7 @@ const hookHandler = async (req, res) => {
     req.on('data', c => { if (body.length < 200000) body += c; });
     req.on('end', () => {
       let p = null;
-      try { p = JSON.parse(body).prompt; } catch {}
+      try { const b = JSON.parse(body); p = b.prompt; jobs.event(id, event, b); } catch {}
       if (typeof p === 'string' && notTyped(p)) return;
       if (typeof p === 'string' && p.trim()) return win.webContents.send('claude:prompt', id, p);
       promptFromTranscript(id, Date.now()).then(t => { if (t && win) win.webContents.send('claude:prompt', id, t); });
@@ -381,6 +449,7 @@ const hookHandler = async (req, res) => {
   // After every tool call Claude Code posts the call (PostToolUse); the absolute paths in it tell which
   // project folder the session is really working in, which can drift from the one its tab was opened on.
   if (event === 'tool') {
+    jobs.event(id, event);
     let body = '';
     req.on('data', c => { if (body.length < 200000) body += c; });
     req.on('end', () => {
@@ -609,6 +678,7 @@ const hookPort = new Promise(res => {
   const done = () => {
     const port = hookServer.address().port;
     if (!process.env.DECK_SHOT) try { fs.writeFileSync(HOOK_FILE, JSON.stringify({ token: HOOK_TOKEN, port })); } catch {}
+    if (process.env.DECK_HOOK_OUT) fs.writeFileSync(process.env.DECK_HOOK_OUT, JSON.stringify({ token: HOOK_TOKEN, port }));   // tests: where Chalk finds a throwaway Deck
     res(port);
   };
   // The last port again: sessions that survived a restart were told it. Right after an update restart the old
@@ -729,12 +799,14 @@ async function hookSettings(id) {
   const port = await hookPort;
   // `|| exit 0`: Deck being away for a moment (restarting) is no failure of yours, so Claude never shows one.
   const hook = event => [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/${event} || exit 0` }] }];
+  const ended = event => [{ hooks: [{ type: 'command', timeout: 25, command: `${CURL} -s -m 20 --retry 8 --retry-connrefused --retry-delay 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/${event} || exit 0` }] }];
   const file = path.join(HOOK_DIR, `${process.pid}-${id}.json`);
   fs.mkdirSync(HOOK_DIR, { recursive: true });
   fs.writeFileSync(file, JSON.stringify({
     hooks: {
       UserPromptSubmit: [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/prompt || exit 0` }] }],
-      Stop: hook('stop'), StopFailure: hook('stop'), Notification: hook('notify'),
+      // Retried while Deck restarts: a job another app waits for would otherwise never be seen to finish.
+      Stop: ended('stop'), StopFailure: ended('fail'), Notification: hook('notify'),
       PostToolUse: [{ hooks: [{ type: 'command', command: `${CURL} -s -m 2 --data-binary @- http://127.0.0.1:${port}/${HOOK_TOKEN}/${id}/tool || exit 0` }] }],
     },
   }));
@@ -760,7 +832,12 @@ const nextSpawnSlot = () => {
 };
 
 // One file for --append-system-prompt-file: the parallel rules plus the preview instructions.
-function systemPromptFile() {
+function systemPromptFile(job) {
+  if (job?.notes) {   // a job from another app brings its own notes along
+    const f = path.join(HOOK_DIR, `${process.pid}-job-${job.id}.md`);
+    fs.writeFileSync(f, fs.readFileSync(systemPromptFile(), 'utf8') + '\n\n' + job.notes);
+    return f;
+  }
   const file = path.join(HOOK_DIR, `${process.pid}-prompt.md`);
   if (!fs.existsSync(file)) {
     fs.mkdirSync(HOOK_DIR, { recursive: true });
@@ -769,8 +846,10 @@ function systemPromptFile() {
   return file;
 }
 
-ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind, cmd, project, meta }) => {
+ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind, cmd, project, meta, job }) => {
   await nextSpawnSlot();
+  jobs.gone(id);   // a new session under this id: whatever job it had is over
+  const work = job && jobs.get(job);
   const env = cleanEnv();
   tabProject.set(id, project || cwd);
   let file, args;
@@ -780,18 +859,21 @@ ipcMain.handle('pty:spawn', async (_e, { id, cwd, cols, rows, kind, cmd, project
     [file, args] = [SHELL, ['-NoLogo', '-NoExit', '-Command', String(cmd || '')]];
     env.BROWSER = 'none';
   } else {
-    [file, args] = [CLAUDE, ['--dangerously-skip-permissions', '--settings', await hookSettings(id), '--append-system-prompt-file', systemPromptFile()]];
+    [file, args] = [CLAUDE, ['--dangerously-skip-permissions', '--settings', await hookSettings(id), '--append-system-prompt-file', systemPromptFile(work)]];
+    if (work) args.push(...(work.resume ? ['--resume', work.resume] : []), jobs.prompt(job));
     env.DECK_PREVIEW = `http://127.0.0.1:${await hookPort}/${HOOK_TOKEN}/${id}`;
   }
   await hostReady;
   hostSend({ t: 'spawn', id, file, args, opts: { name: 'xterm-256color', cwd, cols: cols || 120, rows: rows || 30, env }, meta: meta || {} });
   terms.add(id);
+  if (work) jobs.tab(job, id);
   return true;
 });
 
 // Terminals still running in the host from before a restart; the renderer turns them back into tabs.
 ipcMain.handle('pty:list', async () => {
   const items = await hostList();
+  jobs.keep(new Set(items.filter(it => !it.exited).map(it => it.id)));
   for (const it of items) { if (!it.exited) terms.add(it.id); if (it.meta?.project || it.meta?.path) tabProject.set(it.id, it.meta.project || it.meta.path); }
   return items;
 });
@@ -799,7 +881,7 @@ ipcMain.on('pty:attach', (_e, id) => hostSend({ t: 'attach', id }));
 ipcMain.on('pty:write', (_e, id, data) => hostSend({ t: 'write', id, data }));
 ipcMain.on('os:build', e => { e.returnValue = Number(os.release().split('.')[2]) || 0; });
 ipcMain.on('pty:resize', (_e, id, cols, rows) => hostSend({ t: 'resize', id, cols, rows }));
-ipcMain.on('pty:kill', (_e, id) => { hostSend({ t: 'kill', id }); terms.delete(id); });
+ipcMain.on('pty:kill', (_e, id) => { jobs.gone(id); hostSend({ t: 'kill', id }); terms.delete(id); });
 
 // ---------- updates ----------
 // `npm run release` while Deck is open stages the new build next to the installed one (<install>.next,

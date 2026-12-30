@@ -113,7 +113,7 @@ const activeTab = () => tabs.find(t => t.id === activeId);
 
 // A new tab goes directly to the right of the one you're on (Chrome-style), in the bar and in `tabs`,
 // so Ctrl+Tab and the saved session follow what you see. Restoring the session at startup appends instead.
-let restoring = false;
+let restoring = false, started = false;
 function placeTab(t) {
   const cur = restoring ? null : activeTab();
   const i = cur ? tabs.indexOf(cur) : -1;
@@ -148,7 +148,8 @@ function labelFor(project, kind) {
 
 // `live`: a terminal still running in the host from before a Deck restart; the tab reattaches to it
 // (same id, its recent output replayed) instead of starting a new session.
-async function newTab(project, kind = 'claude', focus = true, server = null, live = null) {
+// `job`: a job from Chalk; main.js starts the session with it already sent (see openJob).
+async function newTab(project, kind = 'claude', focus = true, server = null, live = null, job = null) {
   const id = live ? live.id : `t${nextId++}`;
   const el = document.createElement('div');
   el.className = 'term' + (kind === 'claude' ? ' claude' : '');
@@ -179,6 +180,10 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(xt);
+  // Opened in the background it can't be measured, and what Claude Code prints at a wrong size stays that way: take the
+  // size of the terminal on screen.
+  const shown = job && !focus ? activeTab()?.term : null;
+  if (shown?.cols) term.resize(shown.cols, shown.rows);
   term.attachCustomKeyEventHandler(e => terminalKey(e, term));
   term.registerLinkProvider(fileLinkProvider(term, project));
   term.onData(d => {
@@ -203,6 +208,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   // Claude Code titles its terminal with what it's working on ("✳ Fix preview tab switching"), with a spinner
   // glyph in front while busy. That goes in the tab's hover text.
   term.onTitleChange(raw => {
+    window.deck.title(id, String(raw || ''));
     const title = String(raw || '').replace(/^[\s\u2800-\u28FF✳✶✻✽✢·*⏺●◐◓◑◒…]+/u, '').trim();
     tab.title = title;
     relabel(tab);
@@ -262,9 +268,18 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
   if (live) {
     if (kind === 'claude') tab.needsRepaint = true;
     window.deck.attach(id);
-  } else await window.deck.spawn({ id, cwd: server?.cwd || project.path, project: project.path, cmd: server?.cmd, cols: term.cols, rows: term.rows, kind, meta: { path: project.path, name: project.name, kind, server } });
+  } else await window.deck.spawn({ id, cwd: server?.cwd || project.path, project: project.path, cmd: server?.cmd, cols: term.cols, rows: term.rows, kind, job, meta: { path: project.path, name: project.name, kind, server } });
   saveSession();
   return tab;
+}
+
+// A job from Chalk (chalkApi in main.js): its own Claude tab, opened behind the one you're on.
+async function openJob(job, dir) {
+  while (restoring || !started) await new Promise(r => setTimeout(r, 100));
+  const known = () => projects.find(p => normPath(p.path) === normPath(dir));
+  if (!known()) await loadProjects();
+  const t = await newTab(known() || { name: baseName(dir), path: dir, mtime: Date.now() }, 'claude', false, null, null, job);
+  return t.id;
 }
 
 // Drag a tab sideways to reorder it, Chrome-style: the tab sticks to the cursor, the
@@ -1671,5 +1686,6 @@ $('#update').onclick = () => { $('#update').textContent = 'Restarting…'; windo
   const last = sortedProjects()[0];
   if (!tabs.length && last) for (let i = 0; i < START_TABS; i++) await newTab(last, 'claude', i === 0);
   restoring = false;
+  started = true;
   if (!tabs.length) $('#search').focus();
 })();
