@@ -244,7 +244,7 @@ ipcMain.handle('projects:create', async (_e, name) => {
   const full = path.join(PROJECTS, name);
   if (fs.existsSync(full)) return { name, path: full };
   fs.mkdirSync(full, { recursive: true });
-  await new Promise(res => execFile('git', ['init', '-q'], { cwd: full }, () => res()));
+  await new Promise(res => execFile('git', ['init', '-q'], { cwd: full, windowsHide: true }, () => res()));
   return { name, path: full };
 });
 
