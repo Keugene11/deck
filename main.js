@@ -390,7 +390,7 @@ const hookHandler = async (req, res) => {
       // A local page with nothing behind it would only add a dead "Nothing is running" tab to the pane.
       if (isLocal(url) && !(await localUp(url))) return text(409, `Nothing is running at ${url}, so it was not opened. Start the server first (or check the port), then call /preview again.`);
       win.webContents.send('preview:open', id, url, { newtab });
-      return text(200, !url ? 'Preview shown.' : newtab ? `Opened in a new preview tab: ${url}` : `Opened in the preview: ${url}`);
+      return text(200, !url ? 'Preview shown.' : `Opened in the preview: ${url}`);
     }
     // A row picker under the page: the screens/states/designs of the thing being built, one click apart.
     // s=Label|url[|phone|pc], repeated, in order. clear=1 removes it. The first screen opens now.
@@ -416,7 +416,8 @@ const hookHandler = async (req, res) => {
     if (event === 'shot' || event === 'console') {
       // A session that isn't on screen checks the page it loaded itself, not whatever tab you have in front.
       const own = String(id) !== activeTabId ? ownedWc.get(String(id)) : null;
-      const mine = own && !own.isDestroyed() ? own : null;
+      if (own?.isDestroyed()) return text(404, 'Your preview tab was closed to keep the pane tidy. Open your page again with /preview?url=…');
+      const mine = own || null;
       const wc = mine || (project && previewWc.get(project.toLowerCase()));
       if (!wc || wc.isDestroyed()) return text(404, 'No page is open in the front preview tab for this project. Open one with /preview?url=…');
       if (event === 'console') {

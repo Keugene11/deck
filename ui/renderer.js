@@ -445,6 +445,7 @@ function activate(id) {
   renderFileTree();
   showPreviewFor(t?.project || null);
   const own = t && groupFor(t.project).tabs.filter(v => pvOwner(v) === t.id).sort((a, b) => (b.usedAt || 0) - (a.usedAt || 0))[0];
+  if (t?.pvTrimmed) { previewGo(t.project, t.pvTrimmed, { show: false, match: true, by: t }); return; }
   const back = bring || t?.pvFront || own;
   if (back && groupFor(t.project).tabs.includes(back) && groupFor(t.project).active !== back) selectPvTab(t.project, back);
 }
@@ -460,7 +461,7 @@ function closeTab(id) {
   // Its session is gone: drop the preview tabs it opened in the background (never the one you're looking at).
   for (const [path, g] of pv.groups) {
     const p = t.project?.path === path ? t.project : projects.find(x => x.path === path) || (pv.project?.path === path ? pv.project : null);
-    if (p) for (const v of g.tabs.filter(v => (v.opener === id || v.owner === id) && v !== g.active)) closePvTab(p, v);
+    if (p) for (const v of g.tabs.filter(v => (v.owner === id) && v !== g.active)) closePvTab(p, v);
   }
   if (t.kind === 'server') serverStopped(t);
   if (activeId === id) activate(tabs[Math.min(i, tabs.length - 1)]?.id ?? null);
@@ -1056,13 +1057,18 @@ function normUrl(raw) {
 }
 const newView = url => ({ key: pvKey++, url: url || '', title: '', box: null, wv: null, ready: false, failed: null, stale: false });
 // This project's tabs, restored from the last run (lazily: a tab only loads once you look at it).
+const liveIds = new Set();   // sessions that survived the restart, so their saved preview tabs are still theirs
 function groupFor(p) {
   let g = pv.groups.get(p.path);
   if (g) return g;
   const saved = pv.saved[p.path] || (pv.urls[p.path] ? { urls: [pv.urls[p.path]], active: 0 } : null);
-  const list = (saved?.urls || []).filter(Boolean).map(newView);
+  const all = (saved?.urls || []).map((url, i) => Object.assign(newView(url), {
+    user: !!saved.user?.[i], owner: liveIds.has(saved.owners?.[i]) ? saved.owners[i] : '' }));
+  const front = all[Math.min(Math.max(saved?.active || 0, 0), all.length - 1)];
+  // Leftovers of sessions that are gone stay gone: only your own tabs, live sessions' tabs and the front one return.
+  const list = all.filter(v => v === front || v.user || v.owner);
   if (!list.length) list.push(newView(''));
-  g = { tabs: list, active: list[Math.min(Math.max(saved?.active || 0, 0), list.length - 1)] };
+  g = { tabs: list, active: front || list[0] };
   pv.groups.set(p.path, g);
   // Restored local pages whose server has since stopped are just dead tabs: drop them.
   for (const v of list) if (isLocalUrl(v.url)) window.deck.previewAlive(v.url).then(up => { if (!up && !serverRunning(p) && g.tabs.includes(v)) closePvTab(p, v); });
@@ -1077,7 +1083,7 @@ function savePvTabs(p) {
   if (!g) return;
   const kept = g.tabs.filter(v => v.url);
   if (kept.length) {
-    pv.saved[p.path] = { urls: kept.map(v => v.url), active: Math.max(0, kept.indexOf(g.active)) };
+    pv.saved[p.path] = { urls: kept.map(v => v.url), user: kept.map(v => !!v.user), owners: kept.map(v => v.owner || ''), active: Math.max(0, kept.indexOf(g.active)) };
     pv.urls[p.path] = g.active.url || kept[0].url;
   } else { delete pv.saved[p.path]; delete pv.urls[p.path]; }
   store.set('previewTabs', pv.saved);
@@ -1229,50 +1235,58 @@ function cyclePvTab(dir) {
 // reuses a tab already showing that page (same origin + path), bringing it to the front and loading the URL again.
 // quiet: the terminal tab of a session that isn't on screen. Its page goes into a preview tab it owns (reused
 // on its next call) and the tab in front is never navigated or switched; you see it when you go to that session.
-// A Claude session gets at most this many preview tabs. Past that, its least recently used tab (never the one
-// you're looking at) takes the new page instead of piling up another tab.
-const PV_PER_SESSION = 2;
-const pvOwner = v => v?.owner || v?.opener || '';
-function sessionPvTab(project, by) {
+// Claude's tabs never pile up: one per session, PV_MAX per project, and no page twice in the background. Tabs you
+// opened yourself (v.user: a URL you typed in a tab of your own) don't count and are never reused or closed here.
+const PV_MAX = 3;
+const pvOwner = v => v?.owner || '';
+function trimPvTabs(project, keep) {
   const g = groupFor(project);
-  const mine = g.tabs.filter(x => x !== g.active && (x.opener === by.id || x.owner === by.id));
-  if (mine.length + (g.active.opener === by.id || g.active.owner === by.id ? 1 : 0) < PV_PER_SESSION) return addPvTab(project);
-  return mine.sort((a, b) => (a.usedAt || 0) - (b.usedAt || 0))[0] || addPvTab(project);
+  // Another session's page: going to that session opens it again (see activate).
+  const drop = x => { const t = tabs.find(t => t.id === x.owner); if (t && x.owner !== keep.owner) t.pvTrimmed = x.url; closePvTab(project, x); };
+  const spare = () => g.tabs.filter(x => x !== keep && x !== g.active && !x.user && x.url);
+  for (const x of spare()) if (x.url === keep.url || (keep.owner && x.owner === keep.owner)) drop(x);
+  const over = g.tabs.filter(x => !x.user && x.url).length - PV_MAX;
+  if (over > 0) for (const x of spare().sort((a, b) => (a.usedAt || 0) - (b.usedAt || 0)).slice(0, over)) drop(x);
 }
 
 function previewGo(project, raw, { show = true, newTab = false, match = false, quiet = null, by = null } = {}) {
   const url = normUrl(raw);
   if (!url) return;
   const g = groupFor(project);
+  const who = quiet || by;
   let v;
-  if (quiet) {
-    // Its own tab, unless that's the one in front right now (you brought it forward and are looking at it
-    // from another session): then it gets a fresh tab, so the page you're on never changes under you.
-    const own = !newTab && quiet.pvView && quiet.pvView !== g.active && g.tabs.includes(quiet.pvView) ? quiet.pvView : null;
-    v = own || (match && g.tabs.find(x => x !== g.active && !x.owner && x.url && sameDoc(x.url, url))) || sessionPvTab(project, quiet);
-    v.owner = quiet.id; quiet.pvView = v;
-  } else {
-    // A session never loads its page over a tab another live session put there: sessions in one folder often
-    // build different apps (one on Watcher, one on Latch), and that was the preview "switching projects".
-    const theirs = x => by && pvOwner(x) && pvOwner(x) !== by.id && tabs.some(t => t.id === pvOwner(x));
-    const front = theirs(g.active) ? null : g.active;
-    v = newTab && g.active.url ? (by ? sessionPvTab(project, by) : addPvTab(project)) :   // an empty tab in front takes it instead
-      newTab ? g.active :
-      (match && g.tabs.find(x => x.url && sameDoc(x.url, url) && !theirs(x))) ||
-      front || (by.pvView && g.tabs.includes(by.pvView) && !theirs(by.pvView) ? by.pvView : sessionPvTab(project, by));
-    if (by) { v.opener = by.id; by.pvView = v; }
-  }
+  if (who) {
+    who.pvTrimmed = null;
+    // The page you're looking at, wanted by a session in the background: no second copy, just offer a reload.
+    if (quiet && g.active.url === url) {
+      g.active.stale = true; quiet.pvView = g.active;
+      if (g.active.ready) window.deck.previewOwned(quiet.id, g.active.wcId);
+      if (pvOnScreen(project)) renderPreview();
+      return;
+    }
+    // A session never loads its page over a tab another live session put there (sessions in one folder often build
+    // different apps), over a tab of yours, or, from the background, over the one in front.
+    const theirs = x => pvOwner(x) && pvOwner(x) !== who.id && tabs.some(t => t.id === pvOwner(x));
+    const free = x => !(quiet && x === g.active) && !theirs(x);
+    v = (match && g.tabs.find(x => free(x) && x.url && sameDoc(x.url, url))) ||
+      g.tabs.find(x => free(x) && x.owner === who.id) ||
+      (free(g.active) && !g.active.user ? g.active : null) || addPvTab(project);
+    if (!v.user) v.owner = who.id;
+    who.pvView = v;
+  } else v = newTab && g.active.url ? addPvTab(project) : g.active;   // an empty tab in front takes it instead
   v.url = url; v.stale = false; v.retries = 0; v.failed = null; v.usedAt = Date.now();
   if (!v.wv) ensureView(project, v);
   else if (v.ready) v.wv.loadURL(url).catch(() => {}); else v.wv.src = url;
   if (quiet) {
     if (v.ready) window.deck.previewOwned(quiet.id, v.wcId);
+    trimPvTabs(project, v);
     savePvTabs(project);
     if (pvOnScreen(project)) renderPvTabs(project);
     return v;
   }
   if (by && v.ready) window.deck.previewOwned(by.id, v.wcId);   // its /shot and /console follow its own page
   if (g.active !== v) selectPvTab(project, v); else savePvTabs(project);
+  trimPvTabs(project, v);
   if (show && !pv.open) setPreviewOpen(true);
   if (pvOnScreen(project)) renderPreview();
   return v;
@@ -1401,25 +1415,24 @@ function previewMaybeStale(project) {
 }
 
 // Claude's /preview: a tab already showing that page is reused (and reloaded); otherwise the front tab
-// navigates, or a new preview tab opens when it asked for newtab=1.
+// navigates, unless that one is yours or another session's (see previewGo).
 window.deck.onPreviewOpen((id, url, opts = {}) => {
   const t = tabs.find(x => x.id === id);
   const p = t?.project || pv.project;
   if (!p) return;
-  const how = { newTab: !!opts.newtab, match: !opts.newtab };
+  const how = { match: !opts.newtab };   // newtab=1 only skips the same-page match: a session still has one tab
   // Never switch tabs for this: background Claude sessions call it all the time, often in the same project
   // as the tab you're looking at. A session that isn't on screen loads its page into its own preview tab and
   // its terminal tab gets a marker; going to that tab brings its page to the front.
-  const mark = v => { if (v && t) v.opener = t.id; };   // which session opened it, for /tabs and /close?mine=1
   if (t && activeTab() && t.id !== activeId) {
-    if (url) { mark(previewGo(p, url, { ...how, show: false, quiet: t })); t.tabEl.classList.add('pv-ready'); }
+    if (url) { previewGo(p, url, { ...how, show: false, quiet: t }); t.tabEl.classList.add('pv-ready'); }
     return;
   }
   if (activeTab() && activeTab().project.path !== p.path) {
-    if (url) mark(previewGo(p, url, { ...how, show: false, by: t }));
+    if (url) previewGo(p, url, { ...how, show: false, by: t });
     return;
   }
-  if (url) mark(previewGo(p, url, { ...how, by: t })); else { setPreviewOpen(true); showPreviewFor(p); }
+  if (url) previewGo(p, url, { ...how, by: t }); else { setPreviewOpen(true); showPreviewFor(p); }
 });
 
 // The row picker: the screens Claude registered for this project (/screens), one button each, under the page.
@@ -1485,7 +1498,7 @@ window.deck.onPreviewScreens((id, list) => {
   // It still gets its first screen loaded into its own tab, waiting for when you go to it.
   if (!list.length) { if (pvOnScreen(p)) renderPreview(); return; }
   if ((!t || !activeTab() || t.id === activeId) && (!activeTab() || activeTab().project.path === p.path)) pickScreen(p, 0, t);
-  else if (t) { const v = previewGo(p, list[0].url, { show: false, quiet: t }); if (v) v.opener = t.id; t.tabEl.classList.add('pv-ready'); }
+  else if (t) { previewGo(p, list[0].url, { show: false, quiet: t }); t.tabEl.classList.add('pv-ready'); }
   if (pvOnScreen(p)) renderPreview();
 });
 
@@ -1496,11 +1509,11 @@ window.pvApi = (id, cmd, q = {}) => {
   const p = t?.project || pv.project;
   if (!p) return { error: 'No project is open for this session.' };
   const g = groupFor(p);
-  const list = () => g.tabs.map((v, i) => `${i + 1}${v === g.active ? ' [front]' : ''}${v.opener === id || v.owner === id ? ' [yours]' : ''}  ${v.url || '(empty)'}`).join('\n');
+  const list = () => g.tabs.map((v, i) => `${i + 1}${v === g.active ? ' [front]' : ''}${v.owner === id ? ' [yours]' : ''}  ${v.url || '(empty)'}`).join('\n');
   if (cmd === 'tabs') return { text: list() };
   let pick;
   if (/^(1|true|yes)$/i.test(q.all || '')) pick = [...g.tabs];
-  else if (/^(1|true|yes)$/i.test(q.mine || '')) pick = g.tabs.filter(v => v.opener === id || v.owner === id);
+  else if (/^(1|true|yes)$/i.test(q.mine || '')) pick = g.tabs.filter(v => v.owner === id);
   else if (q.n) pick = String(q.n).split(',').map(n => g.tabs[Number(n) - 1]).filter(Boolean);
   else if (q.url) { const u = normUrl(q.url); pick = g.tabs.filter(v => v.url && (v.url === u || sameDoc(v.url, u))); }
   else return { error: 'Say which: /close?n=2 (numbers from /tabs, comma-separated), ?url=…, ?mine=1 or ?all=1' };
@@ -1582,7 +1595,7 @@ $('#pv-full').onclick = () => setPreviewFull(!pv.full);
 $('#pv-devtools').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.wcId) window.deck.previewDevtools(v.wcId); };
 $('#pv-external').onclick = () => { const v = pv.project && pvFor(pv.project); if (v?.url) window.deck.openExternal(v.url); };
 $('#pv-url').addEventListener('keydown', e => {
-  if (e.key === 'Enter' && pv.project) { previewGo(pv.project, $('#pv-url').value); e.target.blur(); }
+  if (e.key === 'Enter' && pv.project) { const v = pvFor(pv.project); if (!v.owner) v.user = true; previewGo(pv.project, $('#pv-url').value); e.target.blur(); }
   else if (e.key === 'Escape') { e.target.blur(); renderPreview(); }
 });
 $('#pv-url').addEventListener('focus', e => e.target.select());
@@ -1633,6 +1646,7 @@ $('#update').onclick = () => { $('#update').textContent = 'Restarting…'; windo
   // After an update restart the sessions are still running in the terminal host: reattach to them, in
   // the order the tabs had. Otherwise (Deck was closed) reopen the saved tabs as fresh sessions.
   const live = await window.deck.listLive().catch(() => []);
+  for (const l of live) liveIds.add(l.id);
   if (live.length) {
     const order = store.get('liveOrder', []);
     live.sort((a, b) => (order.indexOf(a.id) + 1 || 1e9) - (order.indexOf(b.id) + 1 || 1e9));
