@@ -133,18 +133,24 @@ const hostList = async () => {
   return new Promise(res => { hostWaiters.set(rid, res); hostSend({ t: 'list', rid }); setTimeout(() => { if (hostWaiters.delete(rid)) res([]); }, 3000); });
 };
 
+// Test runs (DECK_SHOT) happen while the person is using the PC: their window is drawn far off-screen, never takes
+// focus and has no taskbar button. It still counts as shown, so pages lay out, paint and can be captured.
+const TEST_WINDOW = process.env.DECK_SHOT ? { x: -20000, y: -20000, show: false, skipTaskbar: true } : {};
+if (process.env.DECK_SHOT) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 function createWindow() {
   win = new BrowserWindow({
     width: 1400,
     height: 900,
+    ...TEST_WINDOW,
     backgroundColor: '#1e1e1e',
     icon: path.join(__dirname, 'build', 'icon.ico'),
     title: 'Deck',
     autoHideMenuBar: true,
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: '#1f1f1f', symbolColor: '#cccccc', height: 35 },
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), webviewTag: true },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), webviewTag: true, backgroundThrottling: !process.env.DECK_SHOT },
   });
+  if (process.env.DECK_SHOT) win.showInactive();
   // The preview pane is a <webview>: a plain web page, never Node or Deck's preload.
   win.webContents.on('will-attach-webview', (_e, prefs, params) => {
     delete prefs.preload;

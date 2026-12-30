@@ -23,6 +23,8 @@ const hostAlive = () => { try { process.kill(JSON.parse(fs.readFileSync(state, '
 
 // The numbered lines (and their wrapped ends) in the active terminal, scrollback included.
 const history = `(() => { const b = activeTab().term.buffer.active, o = []; for (let i = 0; i < b.length; i++) o.push(b.getLine(i).translateToString(true)); return JSON.stringify(o.filter(l => /^(L\\d|x)/.test(l))); })()`;
+// Waits (up to 20 s) until the last numbered line has been printed.
+const printed = `(async () => { for (let i = 0; i < 200; i++) { if (JSON.parse(${history}).some(l => l.startsWith('L120 '))) return 'after ' + i * 100 + ' ms'; await new Promise(r => setTimeout(r, 100)); } return 'never'; })()`;
 (async () => {
 const a = await run([
   { wait: 2500 },
@@ -33,7 +35,8 @@ const a = await run([
   { js: `(() => { const T = activeTab().term; window.__cols = T.cols; T.resize(50, T.rows); return 0; })()` },
   { wait: 1200 },
   { js: `window.deck.write(activeId, "1..120 | % { 'L' + $_ + ' ' + 'x' * 70 }\\r"), 0` },
-  { wait: 1500 },
+  { label: 'printed', js: printed },   // however long a busy PC takes
+  { wait: 500 },
   { js: `(() => { const T = activeTab().term; T.resize(window.__cols, T.rows); return 0; })()` },
   { wait: 1200 },
   { label: 'history', js: history },
