@@ -1,5 +1,7 @@
 // Deck: a project list and terminal tabs, each tab running Claude Code.
-const { app, BrowserWindow, ipcMain, clipboard, shell, dialog, webContents } = require('electron');
+const { app, BrowserWindow, ipcMain, clipboard, shell, dialog, webContents, Menu } = require('electron');
+// No app menu: Electron's default one reloaded the whole window on Ctrl+Shift+R and closed it on Ctrl+Shift+W.
+Menu.setApplicationMenu(null);
 const path = require('path');
 const fs = require('fs');
 const os = require('os');

@@ -221,7 +221,7 @@ async function newTab(project, kind = 'claude', focus = true, server = null, liv
 
   const tabEl = document.createElement('div');
   tabEl.className = 'tab';
-  tabEl.innerHTML = `<span class="dot"></span><span class="label"></span><span class="kind">${kind === 'shell' ? 'pwsh' : kind === 'server' ? 'server' : ''}</span><button class="close" title="Close (Ctrl+Shift+W)">×</button>`;
+  tabEl.innerHTML = `<span class="dot"></span><span class="label"></span><span class="kind">${kind === 'shell' ? 'pwsh' : kind === 'server' ? 'server' : ''}</span><button class="close" title="Close">×</button>`;
   tabEl.querySelector('.label').textContent = kind === 'server' ? `▶ ${server?.label || 'dev server'}` : labelFor(project, kind);
   tabEl.onclick = () => activate(id);
   tabEl.onauxclick = e => { if (e.button === 1) closeTab(id); };
@@ -620,7 +620,7 @@ window.deck.onExit((id, code) => {
   t.tabEl.classList.add('exited');
   setState(t, 'idle');
   if (t.kind === 'server') serverStopped(t);
-  t.term.write(`\r\n\x1b[90m[exited${code ? ` with code ${code}` : ''}. Press Enter to start again, Ctrl+Shift+W to close.]\x1b[0m\r\n`);
+  t.term.write(`\r\n\x1b[90m[exited${code ? ` with code ${code}` : ''}. Press Enter to start again, or close the tab with its ×.]\x1b[0m\r\n`);
 });
 
 // Open tabs come back (as fresh sessions) next time Deck starts.
@@ -658,7 +658,6 @@ function appKey(e) {
   if (e.ctrlKey && !e.shiftKey && k === 's' && t?.kind === 'file') { saveFile(t); return true; }
   if (e.ctrlKey && e.shiftKey && k === 't') { if (t) newTab(t.project, 'claude'); else $('#search').focus(); return true; }
   if (e.ctrlKey && e.shiftKey && (e.code === 'Backquote')) { if (t) newTab(t.project, 'shell'); return true; }
-  if (e.ctrlKey && e.shiftKey && k === 'w') { if (t) closeTab(t.id); return true; }
   if (e.ctrlKey && e.shiftKey && k === 'l') { repaint(t); return true; }
   if (e.ctrlKey && k === 'tab') { cycle(e.shiftKey ? -1 : 1); return true; }
   if (e.ctrlKey && !e.shiftKey && /^[1-9]$/.test(e.key)) { const x = tabs[+e.key - 1]; if (x) activate(x.id); return true; }
@@ -718,7 +717,7 @@ async function newFileTab(project, file) {
 
   const tabEl = document.createElement('div');
   tabEl.className = 'tab file';
-  tabEl.innerHTML = `<span class="dot"></span><span class="label"></span><span class="kind"></span><button class="close" title="Close (Ctrl+Shift+W)">×</button>`;
+  tabEl.innerHTML = `<span class="dot"></span><span class="label"></span><span class="kind"></span><button class="close" title="Close">×</button>`;
   tabEl.querySelector('.label').textContent = baseName(file);
   tabEl.title = file;
   tabEl.onclick = () => activate(id);
